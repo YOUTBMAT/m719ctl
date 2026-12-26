@@ -98,8 +98,9 @@ Na referência, o fd é aberto com `O_RDWR | O_CLOEXEC` (`hidraw_transport.py:17
 - `m719ctl` atual (`packaging/99-m719.rules:9-10`): usa `MODE="0660", GROUP="plugdev", TAG+="uaccess"` para `25a7:fab0` e `25a7:fa7e`.
 - Para Fedora Silverblue (Fase 3): manter regra somente com `TAG+="uaccess"` (sem `MODE=0666` e sem depender de `plugdev`), cobrindo os VID/PID reais (`25a7:fab0`, `25a7:fa7e`, e opcionalmente `3554:f5d5`, `3554:f55e`).
 
-## 7. Dúvidas reais / pontos a validar no hardware
+## 7. Dúvidas reais e achados empíricos no hardware (`25a7:fa7e` / `25a7:fab0`)
 
-1. O mouse conectado neste host é **`25A7:FA7E`**, não `3554:F5D5`. Falta testar com o **cabo USB-C plugado** neste host para confirmar o PID (`25A7:FAB0`?) e se o Report ID `0x06` continua igual.
-2. O Report ID `0x06` neste mouse (`25A7:FA7E`) reporta `64 64 64` (100%). Ainda precisamos validar se o byte `[3]` cai em passos de 5% ou 10% após uso prolongado.
-3. Os bytes finais `c4 8b a3` do Report ID `0x06` não foram decodificados (seguem constantes em todos os testes).
+1. **Confirmado no cabo USB-C (`25a7:fab0`):** no log [battery-watch.csv](file:///var/home/youtbmat/.local/share/m719ctl/battery-watch.csv), ao plugar o cabo o dispositivo apareceu em `/dev/hidraw4` retornando `06 00 00 00 00 00 c4 8b a3` (`status=0x00`, `b3..b5=0`).
+2. **Confirmado com mouse desligado no dongle (`25a7:fa7e`):** mesmo desligando o mouse na chave física, o dongle continuou respondendo `HIDIOCGFEATURE(0x06)` com o último valor em cache (`06 00 02 64 64 64 c4 8b a3`), sem erro e sem mudar o byte `[2]`. Ou seja, `0x06` lê o cache do dongle, não acorda nem consulta o mouse em tempo real.
+3. **Como detectar mouse desligado/dormindo no dongle (a testar):** uma leitura de memória de configuração somente leitura (`raw-read 0x00 2`, Report `0x08` + resposta `0x09`) consulta o mouse de fato pelo rádio 2.4 GHz; se falhar (`NoReply`), indica que o mouse está desligado ou em repouso (tornando o valor de `0x06` `stale`).
+4. **Em aberto:** acompanhar a descarga por mais horas para confirmar se `b3` cai em passos de 5% ou 10%, o papel de `b4`/`b5` e o significado de `c4 8b a3` (que não mudou nem no cabo nem no dongle).
