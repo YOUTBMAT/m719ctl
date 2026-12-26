@@ -94,7 +94,7 @@ def test_battery_cli(monkeypatch, capsys):
     from m719ctl import battery as B
     st = B.BatteryStatus(
         percent=42, charging=False, source="dongle-2.4g",
-        available=True, stale=False, protocol="feature6",
+        available=True, stale=False,
     )
     monkeypatch.setattr(B, "read_battery_status", lambda device=None: st)
     assert cli.main(["battery"]) == 0

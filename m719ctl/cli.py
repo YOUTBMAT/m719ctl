@@ -55,33 +55,35 @@ def _battery_line(mouse):
 
 
 def _format_battery_status(st, show_raw=False):
+    ts = st.timestamp or ""
     lines = []
     if not st.available:
         if st.percent is not None:
-            state = "carregando/cabo" if st.charging else "na bateria"
             lines.append(
-                f"Indisponível agora ({st.error}). Último valor em cache: "
-                f"{st.percent}% ({state}, {st.source}, {st.timestamp})"
+                f"[{ts}] Indisponível ({st.error}). Último valor em cache: "
+                f"{st.percent}% ({st.source})"
             )
         else:
-            lines.append(f"Indisponível ({st.error}).")
-    elif st.percent is None and st.charging:
-        lines.append(f"Com fio ({st.source}, carregando/conectado).")
+            lines.append(f"[{ts}] Indisponível ({st.error}).")
+    elif st.charging:
+        if st.percent is not None and st.stale:
+            lines.append(
+                f"[{ts}] Carregando ({st.source}) — último nível conhecido: {st.percent}% (em cache)"
+            )
+        elif st.percent is not None:
+            lines.append(f"[{ts}] {st.percent}% (carregando, {st.source})")
+        else:
+            lines.append(f"[{ts}] Carregando ({st.source}, percentual indisponível)")
     else:
-        state = "carregando" if st.charging else "na bateria"
-        extra = f", {st.voltage_mv} mV" if st.voltage_mv is not None else ""
-        lines.append(f"{st.percent}% ({state}, {st.source}{extra})")
+        lines.append(f"[{ts}] {st.percent}% (na bateria, {st.source})")
     if show_raw:
-        if st.raw_tx:
-            lines.append(f"TX: {st.raw_tx}")
-        if st.raw_rx:
-            lines.append(f"RX: {st.raw_rx}")
-        if st.device:
-            lines.append(f"DEV: {st.device} ({st.protocol})")
+        rx = st.raw_rx or "(sem resposta)"
+        sb = f"0x{st.status_byte:02x}" if st.status_byte is not None else "-"
+        lines.append(f"[{ts}] RX: {rx}  dev={st.device or '-'}  status={sb}")
     return "\n".join(lines)
 
 
-def _battery_once(args):
+def _battery_once(args, csv_path=None):
     if args.refresh:
         mouse = Mouse.open(args.device, args.dry_run, log=print)
         try:
@@ -107,6 +109,8 @@ def _battery_once(args):
         return 0
 
     st = B.read_battery_status(device=args.device)
+    if csv_path:
+        B.append_battery_csv(csv_path, st)
     if args.json:
         print(json.dumps(st.to_dict(), ensure_ascii=False))
     else:
@@ -115,17 +119,22 @@ def _battery_once(args):
 
 
 def cmd_battery(args, _mouse):
+    csv_path = args.csv
     if args.watch is not None:
         if args.watch <= 0:
             raise ValueError("--watch deve ser maior que 0 segundos")
+        if not csv_path and not args.no_csv:
+            csv_path = B.default_csv_path()
+        if csv_path and not args.json:
+            print(f"Salvando log CSV em: {csv_path}")
         try:
             while True:
-                _battery_once(args)
+                _battery_once(args, csv_path=csv_path)
                 sys.stdout.flush()
                 time.sleep(args.watch)
         except KeyboardInterrupt:
             return 0
-    return _battery_once(args)
+    return _battery_once(args, csv_path=csv_path)
 
 
 def cmd_dump(args, mouse):
@@ -348,12 +357,15 @@ def build_parser():
     s.add_argument("state", choices=["off", "on", "1", "2"])
     s.set_defaults(fn=cmd_dpi_effect)
 
-    s = sub.add_parser("battery", help="ler nível e status de bateria (25a7 e 3554)")
+    s = sub.add_parser("battery", help="ler nível e status de bateria (25a7:fa7e/fab0)")
     s.add_argument("--json", action="store_true", help="saída em JSON")
-    s.add_argument("--watch", type=float, metavar="SEGUNDOS", help="atualizar periodicamente")
-    s.add_argument("--raw", action="store_true", help="mostrar hex bruto TX/RX para depuração")
+    s.add_argument("--watch", type=float, metavar="SEGUNDOS",
+                   help="atualizar periodicamente e registrar em CSV")
+    s.add_argument("--raw", action="store_true", help="mostrar hex bruto com timestamp")
+    s.add_argument("--csv", metavar="ARQUIVO", help="salvar amostras em CSV (padrão no --watch)")
+    s.add_argument("--no-csv", action="store_true", help="não salvar CSV ao usar --watch")
     s.add_argument("--refresh", action="store_true",
-                   help="experimental (25a7): reenvia os mesmos bytes antes de reler")
+                   help="experimental: reenvia os mesmos bytes antes de reler")
     s.set_defaults(fn=cmd_battery, needs_mouse=False)
 
     sub.add_parser("buttons", help="mostrar a ação de cada botão").set_defaults(fn=cmd_buttons)

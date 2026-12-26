@@ -1,0 +1,2 @@
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="25a7", ATTRS{idProduct}=="fa7e|fab0", ENV{M719_DEVICE}="1"
+SUBSYSTEM=="hidraw", ENV{M719_DEVICE}=="1", ATTRS{bInterfaceNumber}=="01", TAG+="uaccess"
