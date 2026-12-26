@@ -1,0 +1,10 @@
+# Regras udev para o Redragon M719 RGB PRO (Invader Pro) — m719ctl
+# O mouse é configurado por HID Feature Reports no /dev/hidraw*, que por padrão só o root acessa.
+# Duas camadas de permissão, para não depender só de uma:
+#  - TAG+="uaccess": dá acesso ao usuário da sessão gráfica ativa (systemd-logind). É a forma
+#    "certa", mas em algumas combinações de display manager só pega em dispositivos plugados
+#    DEPOIS que a sessão já estava ativa.
+#  - GROUP="plugdev" MODE="0660": alternativa mais previsível (usada por Solaar, OpenRGB etc.),
+#    passa a valer sempre que o usuário estiver no grupo plugdev, sem depender de replug.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="25a7", ATTRS{idProduct}=="fab0", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="25a7", ATTRS{idProduct}=="fa7e", MODE="0660", GROUP="plugdev", TAG+="uaccess"

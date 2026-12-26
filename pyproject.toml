@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "m719ctl"
+version = "0.2.0"
+description = "Configuração do Redragon M719 RGB PRO (Invader Pro) no Linux"
+requires-python = ">=3.8"
+license = { text = "GPL-3.0-or-later" }
+
+[project.scripts]
+m719ctl = "m719ctl.cli:main"
+
+[tool.setuptools]
+packages = ["m719ctl"]
