@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
+import json
 import sys
+import time
 
 from . import __version__
+from . import battery as B
 from . import protocol as P
 from .device import Mouse, MouseError, NoReply
 from .transport import find_candidates
@@ -51,22 +54,78 @@ def _battery_line(mouse):
     return f"  Bateria      : ~{b['percent']}% (passos de 10%){extra}"
 
 
-def cmd_battery(args, mouse):
-    b = mouse.read_battery(nudge=args.refresh)
-    if b["wired"]:
-        print("Com fio (carregando/conectado).")
+def _format_battery_status(st, show_raw=False):
+    lines = []
+    if not st.available:
+        if st.percent is not None:
+            state = "carregando/cabo" if st.charging else "na bateria"
+            lines.append(
+                f"Indisponível agora ({st.error}). Último valor em cache: "
+                f"{st.percent}% ({state}, {st.source}, {st.timestamp})"
+            )
+        else:
+            lines.append(f"Indisponível ({st.error}).")
+    elif st.percent is None and st.charging:
+        lines.append(f"Com fio ({st.source}, carregando/conectado).")
     else:
-        print(f"~{b['percent']}% (o app oficial só atualiza em passos de 10%)")
+        state = "carregando" if st.charging else "na bateria"
+        extra = f", {st.voltage_mv} mV" if st.voltage_mv is not None else ""
+        lines.append(f"{st.percent}% ({state}, {st.source}{extra})")
+    if show_raw:
+        if st.raw_tx:
+            lines.append(f"TX: {st.raw_tx}")
+        if st.raw_rx:
+            lines.append(f"RX: {st.raw_rx}")
+        if st.device:
+            lines.append(f"DEV: {st.device} ({st.protocol})")
+    return "\n".join(lines)
+
+
+def _battery_once(args):
     if args.refresh:
+        mouse = Mouse.open(args.device, args.dry_run, log=print)
+        try:
+            b = mouse.read_battery(nudge=True)
+        finally:
+            mouse.close()
+        if args.json:
+            print(json.dumps(b, ensure_ascii=False))
+            return 0
+        if b["wired"]:
+            print("Com fio (carregando/conectado).")
+        else:
+            print(f"~{b['percent']}% (o app oficial só atualiza em passos de 10%)")
         depois = b.get("after_nudge")
         if depois is None:
             print("(não foi possível reler depois do nudge)")
         elif depois["percent"] != b["percent"] or depois["wired"] != b["wired"]:
-            print(f"Depois do nudge: MUDOU -> {'com fio' if depois['wired'] else f'{depois["percent"]}%'} "
+            novo = "com fio" if depois["wired"] else f"{depois['percent']}%"
+            print(f"Depois do nudge: MUDOU -> {novo} "
                   f"(raw: {depois['raw']})  <-- o valor era mesmo cache, o nudge força releitura")
         else:
             print(f"Depois do nudge: igual (raw: {depois['raw']}) — o nudge não mudou nada")
-    return 0
+        return 0
+
+    st = B.read_battery_status(device=args.device)
+    if args.json:
+        print(json.dumps(st.to_dict(), ensure_ascii=False))
+    else:
+        print(_format_battery_status(st, show_raw=args.raw))
+    return 0 if st.available else 2
+
+
+def cmd_battery(args, _mouse):
+    if args.watch is not None:
+        if args.watch <= 0:
+            raise ValueError("--watch deve ser maior que 0 segundos")
+        try:
+            while True:
+                _battery_once(args)
+                sys.stdout.flush()
+                time.sleep(args.watch)
+        except KeyboardInterrupt:
+            return 0
+    return _battery_once(args)
 
 
 def cmd_dump(args, mouse):
@@ -289,10 +348,13 @@ def build_parser():
     s.add_argument("state", choices=["off", "on", "1", "2"])
     s.set_defaults(fn=cmd_dpi_effect)
 
-    s = sub.add_parser("battery", help="status de energia (passos de 10%%; nota: o firmware usa cache e pode demorar a atualizar)")
+    s = sub.add_parser("battery", help="ler nível e status de bateria (25a7 e 3554)")
+    s.add_argument("--json", action="store_true", help="saída em JSON")
+    s.add_argument("--watch", type=float, metavar="SEGUNDOS", help="atualizar periodicamente")
+    s.add_argument("--raw", action="store_true", help="mostrar hex bruto TX/RX para depuração")
     s.add_argument("--refresh", action="store_true",
-                   help="experimental: reenvia os mesmos bytes antes de reler, pra tentar forçar uma leitura nova")
-    s.set_defaults(fn=cmd_battery)
+                   help="experimental (25a7): reenvia os mesmos bytes antes de reler")
+    s.set_defaults(fn=cmd_battery, needs_mouse=False)
 
     sub.add_parser("buttons", help="mostrar a ação de cada botão").set_defaults(fn=cmd_buttons)
 
