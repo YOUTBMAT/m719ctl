@@ -133,7 +133,10 @@ def parse_get_power_reply(
 
 
 def parse_connect_status_reply(data: bytes) -> dict:
-    """Parser puro para resposta 09 03 ... (GetConnectStatus, 17 bytes)."""
+    """Parser puro para resposta 09 03 ... (GetConnectStatus, 17 bytes).
+
+    Semântica PROVISÓRIA: byte[6] deve estar em {0, 1}; online = (byte[6] == 1).
+    """
     raw = bytes(data)
     if len(raw) < P.PACKET_SIZE:
         raise ValueError(f"resposta 09 03 curta ({len(raw)} bytes, esperado {P.PACKET_SIZE})")
@@ -146,12 +149,14 @@ def parse_connect_status_reply(data: bytes) -> dict:
         raise ValueError(f"status != 0x00: 0x{pkt[2]:02x}")
     if (sum(pkt) & 0xFF) != P.CHECKSUM_TARGET:
         raise ValueError(f"checksum inválido (soma={sum(pkt) & 0xFF:#04x}, esperado 0x55)")
+    if pkt[6] not in (0, 1):
+        raise ValueError(f"byte[6] de conexão inválido: {pkt[6]} (esperado 0 ou 1)")
 
     return {
         "raw_rx": pkt.hex(" "),
         "length": pkt[5],
         "online_byte": pkt[6],
-        "online": pkt[6] == 1,
+        "online": pkt[6] == 1,  # PROVISÓRIO até confirmação com hex do mouse acordado
         "checksum_ok": True,
     }
 
@@ -390,6 +395,28 @@ def _query_get_power(path: str, timeout: float = DEFAULT_TIMEOUT) -> Optional[by
     return matched
 
 
+def _query_connect_status(path: str, timeout: float = DEFAULT_TIMEOUT) -> Optional[bytes]:
+    matched, _ = _query_feature_08_cmd(path, QUERY_CONNECT, timeout=timeout)
+    return matched
+
+
+def format_age(updated_at: Optional[str]) -> str:
+    """Formata a idade de um timestamp ISO local (ex.: 'há 5 min')."""
+    if not updated_at:
+        return "há ? min"
+    try:
+        ts = time.mktime(time.strptime(updated_at, "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return "há ? min"
+    mins = max(0, int((time.time() - ts) // 60))
+    if mins < 1:
+        return "agora"
+    if mins < 60:
+        return f"há {mins} min"
+    hours = mins // 60
+    return f"há {hours} h"
+
+
 def _query_feature6(path: str) -> Optional[bytes]:
     t = HidrawTransport(path)
     try:
@@ -440,10 +467,15 @@ def read_battery_status(
     use_cache: bool = True,
     candidates: Optional[list[Candidate]] = None,
     query_power_fn: Callable[[str, float], Optional[bytes]] = _query_get_power,
+    query_connect_fn: Optional[Callable[[str, float], Optional[bytes]]] = _query_connect_status,
     query_feat6_fn: Callable[[str], Optional[bytes]] = _query_feature6,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> BatteryStatus:
-    """Lê bateria usando 08 04 (09 04) como fonte principal e Report 0x06 como fallback."""
+    """Lê bateria usando 08 04 (09 04) como fonte principal e Report 0x06 como fallback.
+
+    Semântica PROVISÓRIA do 08 03 no dongle: se online=(byte[6]==1) for False,
+    marca stale=True e devolve o último valor salvo sem atualizar o cache.
+    """
     if last_good is None and use_cache:
         last_good = load_cached_status()
     cached_pct = last_good.percent if last_good else None
@@ -462,6 +494,31 @@ def read_battery_status(
     for cand in cands:
         last_cand = cand
         src = SOURCE_BY_PID.get(cand.pid, "unknown")
+
+        # 0) No dongle, checa 08 03 (PROVISÓRIO): se byte[6]==0, mouse está dormindo.
+        if src == "dongle-2.4g" and query_connect_fn is not None:
+            try:
+                raw03 = query_connect_fn(cand.path, timeout)
+                if raw03 is not None:
+                    conn = parse_connect_status_reply(raw03)
+                    if not conn["online"]:
+                        return BatteryStatus(
+                            percent=cached_pct,
+                            charging=False,
+                            stale=True,
+                            source=src,
+                            updated_at=last_good.updated_at if last_good else _now_iso(),
+                            available=False,
+                            status_byte=0x00,
+                            raw_tx=QUERY_CONNECT.hex(" "),
+                            raw_rx=conn["raw_rx"],
+                            device=cand.path,
+                            protocol="getconnect03",
+                            error="mouse dormindo",
+                        )
+            except (PermissionError, OSError, ValueError):
+                pass
+
         # 1) Fonte principal: 08 04 -> 09 04
         for attempt in range(max(1, retries)):
             try:

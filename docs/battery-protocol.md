@@ -112,7 +112,8 @@ Porém, nas **quatro** referências independentes da mesma família de chip Comp
   - No cabo (`25a7:fab0`), `byte[6]` mantém o nível e `byte[7] == 1` (`charging=True`).
   - **Escala x10 (`0..10 → 0..100%`) marcada como PROVISÓRIA** até observarmos `0x09` (90%) na descarga real.
 - **Fallback:** Report `0x06` (`HIDIOCGFEATURE`), caso `09 04` falhe.
-- **Opcodes permitidos no módulo de bateria:** apenas `0x03` (`GetConnectStatus`, em sondagem) e `0x04` (`GetPower`). `0x09` e `0x0D` são **PROIBIDOS no código** e bloqueados por teste automatizado.
+- **Detecção de repouso (`08 03` → `09 03`, PROVISÓRIA):** `GetConnectStatus` (`08 03 00 ... 4a`). Semântica **provisória** até confirmação com hex do mouse acordado: `online = (byte[6] == 1)` (apenas `byte[6]` em `{0, 1}`). Se `online == False`, marca `stale=True` e mantém o último valor salvo com `online=True` em `~/.cache/m719ctl/battery.json` (sem sobrescrever o cache pelo `0x04`).
+- **Opcodes permitidos no módulo de bateria:** apenas `0x03` (`GetConnectStatus`) e `0x04` (`GetPower`). `0x09` e `0x0D` são **PROIBIDOS no código** e bloqueados por teste automatizado.
 
 ## 5. Timeouts, retries e repouso
 
