@@ -266,6 +266,18 @@ class MainWindow(Gtk.Window):
             log.exception("erro ao salvar show_in_top_bar no config")
         ok = S.set_service_show_in_top_bar(show)
         log.info("ShowInTopBar toggled -> %s (dbus_ok=%s)", show, ok)
+        if not ok:
+            self.info_label.set_text(
+                "Preferência salva em config.json, mas o serviço m719ctl-battery não está no D-Bus.\n"
+                "Reinicie o serviço com: systemctl --user restart m719ctl-battery.service"
+            )
+            self.infobar.set_message_type(Gtk.MessageType.WARNING)
+            self.infobar.show()
+            self.status.set_text("Preferência salva (serviço ausente no D-Bus)")
+        else:
+            if self.infobar.get_message_type() == Gtk.MessageType.WARNING:
+                self.infobar.hide()
+            self.status.set_text("Barra superior atualizada")
 
     def _on_infobar(self, bar, response):
         bar.hide()

@@ -370,7 +370,7 @@ def cmd_doctor(_args, _mouse):
             "NameHasOwner", GLib.Variant("(s)", ("org.m719ctl.Battery",)),
             GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 500, None,
         ).unpack()[0]
-        print(f"  ativo: {owned}")
+        print(f"  serviço no bus: {'sim' if owned else 'não'}")
         if owned:
             props = bus.call_sync(
                 "org.m719ctl.Battery", "/org/m719ctl/Battery",
@@ -381,7 +381,18 @@ def cmd_doctor(_args, _mouse):
             for k, v in props.items():
                 print(f"  {k}: {v}")
     except Exception as e:
-        print(f"  erro D-Bus: {e}")
+        print(f"  serviço no bus: não ({e})")
+
+    print("\n== Extensão GNOME Shell ==")
+    try:
+        ext_res = subprocess.run(
+            ["gnome-extensions", "list", "--enabled"],
+            capture_output=True, text=True, timeout=3,
+        )
+        ext_active = "m719ctl-battery@youtbmat.github.io" in ext_res.stdout.splitlines()
+        print(f"  extensão ativa: {'sim' if ext_active else 'não'}")
+    except Exception as e:
+        print(f"  extensão ativa: não ({e})")
 
     print("\n== Config e cache ==")
     print(f"  config: {C.config_path()} -> {C.load_config()}")
