@@ -19,7 +19,7 @@ def test_service_introspection_xml_is_valid():
     props = {p.name for p in iface.properties}
     signals = {s.name for s in iface.signals}
     assert {"Refresh", "SetShowInTopBar"} <= methods
-    assert {"Percent", "Charging", "Available", "Stale", "Source", "LastUpdate", "ShowInTopBar"} <= props
+    assert {"Percent", "Charging", "Available", "Stale", "Source", "LastUpdate", "LastUpdateUnix", "ShowInTopBar"} <= props
     assert "Changed" in signals
 
 
@@ -38,3 +38,36 @@ def test_service_refresh_force_queues_when_busy():
     svc._refreshing = True
     svc.refresh_async(force=True)
     assert svc._refresh_queued is True
+
+
+def test_service_last_update_unix():
+    from m719ctl import battery as B
+    svc = S.BatteryService(poll_seconds=60)
+    svc.status = B.BatteryStatus(
+        percent=90, charging=False, stale=False, source="dongle-2.4g",
+        updated_at="2026-12-27T00:10:00", available=True,
+    )
+    props = svc._props_dict()
+    assert props["LastUpdateUnix"].unpack() > 0
+    svc.status = B.BatteryStatus(
+        percent=90, charging=False, stale=True, source="dongle-2.4g",
+        updated_at=None, available=False,
+    )
+    assert svc._props_dict()["LastUpdateUnix"].unpack() == 0
+
+
+def test_service_emit_changed_builds_valid_gvariants():
+    class FakeConn:
+        def __init__(self):
+            self.emitted = []
+
+        def emit_signal(self, dest, path, iface, name, variant):
+            self.emitted.append((iface, name, variant.unpack()))
+
+    svc = S.BatteryService(poll_seconds=60)
+    svc.connection = FakeConn()
+    svc._emit_changed()
+    assert len(svc.connection.emitted) == 2
+    assert svc.connection.emitted[0][1] == "Changed"
+    assert svc.connection.emitted[1][1] == "PropertiesChanged"
+    assert "ShowInTopBar" in svc.connection.emitted[1][2][1]

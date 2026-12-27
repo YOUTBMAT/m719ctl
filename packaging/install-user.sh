@@ -39,6 +39,11 @@ cp "$HERE/gnome-extension/$EXT_UUID/metadata.json" "$EXT_DIR/"
 cp "$HERE/gnome-extension/$EXT_UUID/extension.js" "$EXT_DIR/"
 cp "$HERE/gnome-extension/$EXT_UUID/stylesheet.css" "$EXT_DIR/"
 
+GIT_HASH="$(git -C "$DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+cat > "$EXT_DIR/build.json" <<BUILDJSON
+{"commit": "$GIT_HASH", "installed_at": "$(date -Iseconds)"}
+BUILDJSON
+
 systemctl --user daemon-reload
 systemctl --user enable --now m719ctl-battery.service
 

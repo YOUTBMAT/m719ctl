@@ -10,6 +10,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 const BUS_NAME = 'org.m719ctl.Battery';
 const OBJ_PATH = '/org/m719ctl/Battery';
+const IFACE_NAME = 'org.m719ctl.Battery';
 const IFACE_XML = `
 <node>
   <interface name="org.m719ctl.Battery">
@@ -31,30 +32,52 @@ const IFACE_XML = `
     <property type="b" name="Stale" access="read"/>
     <property type="s" name="Source" access="read"/>
     <property type="s" name="LastUpdate" access="read"/>
+    <property type="t" name="LastUpdateUnix" access="read"/>
     <property type="b" name="ShowInTopBar" access="readwrite"/>
   </interface>
 </node>`;
 
 const BatteryProxy = Gio.DBusProxy.makeProxyWrapper(IFACE_XML);
 
-function formatAgeAndTime(isoStr) {
-    if (!isoStr)
-        return 'último valor conhecido';
-    const dt = GLib.DateTime.new_from_iso8601(isoStr, GLib.TimeZone.new_local());
+function formatAgeFromUnix(unixSec, isoStr) {
+    let dt = null;
+    if (unixSec > 0) {
+        dt = GLib.DateTime.new_from_unix_local(unixSec);
+    } else if (isoStr) {
+        dt = GLib.DateTime.new_from_iso8601(isoStr, GLib.TimeZone.new_local());
+    }
     if (!dt)
-        return 'último valor conhecido';
+        return {text: 'desconhecido', parsed: false};
     const now = GLib.DateTime.new_now_local();
     const mins = Math.max(0, Math.floor(now.difference(dt) / 60000000));
     const hhmm = dt.format('%H:%M');
     if (mins < 1)
-        return `agora (${hhmm})`;
+        return {text: `agora (${hhmm})`, parsed: true};
     if (mins < 60)
-        return `há ${mins} min (${hhmm})`;
-    return `há ${Math.floor(mins / 60)} h (${hhmm})`;
+        return {text: `há ${mins} min (${hhmm})`, parsed: true};
+    return {text: `há ${Math.floor(mins / 60)} h (${hhmm})`, parsed: true};
 }
 
 export default class M719BatteryExtension extends Extension {
+    _readBuildTag() {
+        try {
+            const file = this.dir.get_child('build.json');
+            const [ok, bytes] = file.load_contents(null);
+            if (ok) {
+                const data = JSON.parse(new TextDecoder().decode(bytes));
+                if (data.commit)
+                    return `build ${data.commit}`;
+            }
+        } catch (_e) {
+            // fallback abaixo
+        }
+        return 'build dev';
+    }
+
     enable() {
+        this._buildTag = this._readBuildTag();
+        console.log(`[m719ctl-battery] enable() ${this._buildTag}`);
+
         this._indicator = new PanelMenu.Button(0.0, this.metadata.name, false);
         this._box = new St.BoxLayout({style_class: 'panel-status-menu-box'});
         this._icon = new St.Icon({
@@ -70,6 +93,8 @@ export default class M719BatteryExtension extends Extension {
         this._box.add_child(this._label);
         this._indicator.add_child(this._box);
 
+        this._buildItem = new PopupMenu.PopupMenuItem(this._buildTag, {reactive: false});
+        this._indicator.menu.addMenuItem(this._buildItem);
         this._statusItem = new PopupMenu.PopupMenuItem('Aguardando serviço…', {reactive: false});
         this._indicator.menu.addMenuItem(this._statusItem);
         this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
@@ -89,7 +114,7 @@ export default class M719BatteryExtension extends Extension {
             try {
                 Gio.Subprocess.new([bin, 'gui'], Gio.SubprocessFlags.NONE);
             } catch (e) {
-                logError(e, 'm719ctl: falha ao abrir GUI');
+                console.log(`[m719ctl-battery] erro ao abrir GUI: ${e}`);
             }
         });
         this._indicator.menu.addMenuItem(this._openItem);
@@ -97,31 +122,143 @@ export default class M719BatteryExtension extends Extension {
         Main.panel.addToStatusArea(this.uuid, this._indicator, 0, 'right');
         this._setIndicatorVisible(false);
 
+        this._state = {
+            percent: -1,
+            charging: false,
+            available: false,
+            stale: true,
+            lastUpdate: '',
+            lastUpdateUnix: 0,
+            showInTopBar: false,
+        };
+
+        this._watchId = Gio.bus_watch_name(
+            Gio.BusType.SESSION,
+            BUS_NAME,
+            Gio.BusNameWatcherFlags.NONE,
+            (_conn, _name, owner) => {
+                console.log(`[m719ctl-battery] name-owner appeared: ${owner}`);
+                this._destroyProxy();
+                this._createProxy();
+            },
+            (_conn, _name) => {
+                console.log('[m719ctl-battery] name-owner vanished');
+                this._destroyProxy();
+                this._setIndicatorVisible(false);
+            }
+        );
+
+        this._ageTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 30, () => {
+            if (this._proxy && this._proxy.g_name_owner)
+                this._render();
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _destroyProxy() {
+        if (this._proxy) {
+            if (this._changedId)
+                this._proxy.disconnectSignal(this._changedId);
+            if (this._propsId)
+                this._proxy.disconnect(this._propsId);
+            if (this._ownerId)
+                this._proxy.disconnect(this._ownerId);
+            this._proxy = null;
+        }
+        this._changedId = 0;
+        this._propsId = 0;
+        this._ownerId = 0;
+    }
+
+    _createProxy() {
+        console.log('[m719ctl-battery] criando proxy D-Bus');
         this._proxy = new BatteryProxy(
             Gio.DBus.session,
             BUS_NAME,
             OBJ_PATH,
             (proxy, error) => {
                 if (error) {
-                    logError(error, 'm719ctl: erro ao conectar no D-Bus');
+                    console.log(`[m719ctl-battery] erro proxy: ${error}`);
                     return;
                 }
-                this._syncFromProxy();
+                console.log('[m719ctl-battery] proxy pronto, lendo GetAll');
+                this._fetchAllProps();
             }
         );
 
         this._changedId = this._proxy.connectSignal('Changed', (_proxy, _sender, params) => {
             const [pct, charging, available, stale, lastUpdate, showInTopBar] = params;
-            this._applyState(pct, charging, available, stale, lastUpdate, showInTopBar);
+            console.log(`[m719ctl-battery] Changed: pct=${pct} chg=${charging} avail=${available} stale=${stale} show=${showInTopBar}`);
+            this._state.percent = Number(pct);
+            this._state.charging = Boolean(charging);
+            this._state.available = Boolean(available);
+            this._state.stale = Boolean(stale);
+            this._state.lastUpdate = String(lastUpdate || '');
+            this._state.showInTopBar = Boolean(showInTopBar);
+            this._fetchAllProps();
         });
-        this._propsId = this._proxy.connect('g-properties-changed', () => this._syncFromProxy());
-        this._ownerId = this._proxy.connect('notify::g-name-owner', () => this._syncFromProxy());
 
-        // Atualiza texto relativo ("há X min") a cada 30 s mesmo sem sinal D-Bus
-        this._ageTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 30, () => {
-            this._syncFromProxy();
-            return GLib.SOURCE_CONTINUE;
+        this._propsId = this._proxy.connect('g-properties-changed', (_proxy, changed, invalidated) => {
+            const unpacked = changed ? changed.deepUnpack() : {};
+            console.log(`[m719ctl-battery] PropertiesChanged: ${JSON.stringify(unpacked)} invalidated=${JSON.stringify(invalidated)}`);
+            if ('Percent' in unpacked)
+                this._state.percent = Number(unpacked.Percent);
+            if ('Charging' in unpacked)
+                this._state.charging = Boolean(unpacked.Charging);
+            if ('Available' in unpacked)
+                this._state.available = Boolean(unpacked.Available);
+            if ('Stale' in unpacked)
+                this._state.stale = Boolean(unpacked.Stale);
+            if ('LastUpdate' in unpacked)
+                this._state.lastUpdate = String(unpacked.LastUpdate || '');
+            if ('LastUpdateUnix' in unpacked)
+                this._state.lastUpdateUnix = Number(unpacked.LastUpdateUnix || 0);
+            if ('ShowInTopBar' in unpacked)
+                this._state.showInTopBar = Boolean(unpacked.ShowInTopBar);
+            this._render();
         });
+
+        this._ownerId = this._proxy.connect('notify::g-name-owner', () => {
+            console.log(`[m719ctl-battery] notify::g-name-owner -> ${this._proxy?.g_name_owner}`);
+            if (this._proxy?.g_name_owner)
+                this._fetchAllProps();
+            else
+                this._setIndicatorVisible(false);
+        });
+    }
+
+    _fetchAllProps() {
+        if (!this._proxy)
+            return;
+        Gio.DBus.session.call(
+            BUS_NAME,
+            OBJ_PATH,
+            'org.freedesktop.DBus.Properties',
+            'GetAll',
+            new GLib.Variant('(s)', [IFACE_NAME]),
+            new GLib.VariantType('(a{sv})'),
+            Gio.DBusCallFlags.NONE,
+            1000,
+            null,
+            (conn, res) => {
+                try {
+                    const out = conn.call_finish(res);
+                    const [props] = out.deepUnpack();
+                    this._state = {
+                        percent: Number(props.Percent ?? -1),
+                        charging: Boolean(props.Charging),
+                        available: Boolean(props.Available),
+                        stale: Boolean(props.Stale),
+                        lastUpdate: String(props.LastUpdate || ''),
+                        lastUpdateUnix: Number(props.LastUpdateUnix || 0),
+                        showInTopBar: Boolean(props.ShowInTopBar),
+                    };
+                    this._render();
+                } catch (e) {
+                    console.log(`[m719ctl-battery] erro GetAll: ${e}`);
+                }
+            }
+        );
     }
 
     _setIndicatorVisible(visible) {
@@ -132,26 +269,18 @@ export default class M719BatteryExtension extends Extension {
             this._indicator.container.visible = visible;
     }
 
-    _syncFromProxy() {
-        if (!this._indicator || !this._proxy)
-            return;
-        if (!this._proxy.g_name_owner) {
-            this._setIndicatorVisible(false);
-            return;
-        }
-        this._applyState(
-            Number(this._proxy.Percent),
-            Boolean(this._proxy.Charging),
-            Boolean(this._proxy.Available),
-            Boolean(this._proxy.Stale),
-            String(this._proxy.LastUpdate || ''),
-            Boolean(this._proxy.ShowInTopBar),
-        );
-    }
-
-    _applyState(pct, charging, available, stale, lastUpdate, showInTopBar) {
+    _render() {
         if (!this._indicator)
             return;
+        const {percent: pct, charging, available, stale, lastUpdate, lastUpdateUnix, showInTopBar} = this._state;
+        const age = formatAgeFromUnix(lastUpdateUnix, lastUpdate);
+        const isSleeping = stale || !available;
+
+        console.log(
+            `[m719ctl-battery] render: Avail=${available} Stale=${stale} Pct=${pct} ` +
+            `LastUpdate="${lastUpdate}" Unix=${lastUpdateUnix} Show=${showInTopBar} -> age="${age.text}" sleeping=${isSleeping}`
+        );
+
         if (!showInTopBar) {
             this._setIndicatorVisible(false);
             return;
@@ -175,14 +304,15 @@ export default class M719BatteryExtension extends Extension {
             : `battery-level-${level}-symbolic`;
         this._label.text = `${pct}%`;
 
-        const ageText = formatAgeAndTime(lastUpdate);
-        if (stale || !available) {
+        if (isSleeping) {
             this._box.add_style_class_name('m719-battery-stale');
-            this._statusItem.label.text = `Dormindo · ${ageText}`;
+            this._statusItem.label.text = age.parsed
+                ? `Dormindo · ${age.text}`
+                : 'Dormindo · último valor conhecido';
         } else if (charging) {
-            this._statusItem.label.text = `Carregando · ${ageText}`;
+            this._statusItem.label.text = `Carregando · ${age.text}`;
         } else {
-            this._statusItem.label.text = `Última leitura: ${ageText}`;
+            this._statusItem.label.text = `Última leitura: ${age.text}`;
         }
 
         if (!charging && pct <= 20)
@@ -190,22 +320,16 @@ export default class M719BatteryExtension extends Extension {
     }
 
     disable() {
+        console.log('[m719ctl-battery] disable()');
+        if (this._watchId) {
+            Gio.bus_unwatch_name(this._watchId);
+            this._watchId = 0;
+        }
         if (this._ageTimerId) {
             GLib.source_remove(this._ageTimerId);
             this._ageTimerId = 0;
         }
-        if (this._proxy) {
-            if (this._changedId)
-                this._proxy.disconnectSignal(this._changedId);
-            if (this._propsId)
-                this._proxy.disconnect(this._propsId);
-            if (this._ownerId)
-                this._proxy.disconnect(this._ownerId);
-            this._proxy = null;
-        }
-        this._changedId = 0;
-        this._propsId = 0;
-        this._ownerId = 0;
+        this._destroyProxy();
 
         if (this._refreshItem && this._refreshConnId)
             this._refreshItem.disconnect(this._refreshConnId);
@@ -221,6 +345,7 @@ export default class M719BatteryExtension extends Extension {
         this._box = null;
         this._icon = null;
         this._label = null;
+        this._buildItem = null;
         this._statusItem = null;
         this._refreshItem = null;
         this._openItem = null;

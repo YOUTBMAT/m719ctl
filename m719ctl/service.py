@@ -43,6 +43,7 @@ INTROSPECTION_XML = f"""
     <property type="b" name="Stale" access="read"/>
     <property type="s" name="Source" access="read"/>
     <property type="s" name="LastUpdate" access="read"/>
+    <property type="t" name="LastUpdateUnix" access="read"/>
     <property type="b" name="ShowInTopBar" access="readwrite"/>
   </interface>
 </node>
@@ -185,6 +186,14 @@ class BatteryService:
         self._owner_id = 0
         self._timer_id = 0
 
+    def _last_update_unix(self) -> int:
+        if not self.status.updated_at:
+            return 0
+        try:
+            return int(time.mktime(time.strptime(self.status.updated_at, "%Y-%m-%dT%H:%M:%S")))
+        except ValueError:
+            return 0
+
     def _props_dict(self) -> dict[str, GLib.Variant]:
         pct = -1 if self.status.percent is None else int(self.status.percent)
         return {
@@ -194,6 +203,7 @@ class BatteryService:
             "Stale": GLib.Variant("b", bool(self.status.stale)),
             "Source": GLib.Variant("s", self.status.source or "unknown"),
             "LastUpdate": GLib.Variant("s", self.status.updated_at or ""),
+            "LastUpdateUnix": GLib.Variant("t", self._last_update_unix()),
             "ShowInTopBar": GLib.Variant("b", bool(self.show_in_top_bar)),
         }
 
@@ -208,7 +218,7 @@ class BatteryService:
                 IFACE_NAME,
                 "Changed",
                 GLib.Variant(
-                    "(ibbbssb)",
+                    "(ibbbsb)",
                     (
                         pct,
                         bool(self.status.charging),

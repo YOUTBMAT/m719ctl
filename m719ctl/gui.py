@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Interface gráfica (GTK3 / PyGObject, já presente no Linux Mint)."""
+import logging
 import threading
 
 import gi
@@ -13,6 +14,8 @@ from . import config as C  # noqa: E402
 from . import protocol as P  # noqa: E402
 from . import service as S  # noqa: E402
 from .device import Mouse, NoDevice  # noqa: E402
+
+log = logging.getLogger("m719ctl.gui")
 
 EFFECT_ITEMS = [("steady", "Cor fixa"), ("breathing", "Respiração"),
                 ("streaming", "Streaming (arco-íris)"), ("off", "Desligado")]
@@ -250,8 +253,9 @@ class MainWindow(Gtk.Window):
         try:
             C.save_config(cfg)
         except OSError:
-            pass
-        S.set_service_show_in_top_bar(show)
+            log.exception("erro ao salvar show_in_top_bar no config")
+        ok = S.set_service_show_in_top_bar(show)
+        log.info("ShowInTopBar toggled -> %s (dbus_ok=%s)", show, ok)
 
     def _on_infobar(self, bar, response):
         bar.hide()
