@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Leitura de bateria do Redragon M719 RGB PRO (revisão 25A7:FA7E / 25A7:FAB0).
 
-Usa exclusivamente o Report ID 0x06 via HIDIOCGFEATURE (somente leitura),
-reaproveitando HidrawTransport, find_candidates e constantes de protocol.py.
-Inclui cache em disco, detecção de estado offline/carregando, log CSV e
-política de aviso de bateria baixa (inspirada no redragon-battery-monitor, MIT).
+Fonte principal: comando 0x04 (GetPower: TX 08 04 ... 49 -> RX 09 04 ...).
+Fallback: Feature Report 0x06 (HIDIOCGFEATURE, somente leitura).
+Sondagem de conexão: comando 0x03 (GetConnectStatus: TX 08 03 ... 4A -> RX 09 03 ...).
+
+Aviso: a escala x10 (0..10 -> 0..100%) no 09 04 é PROVISÓRIA até observarmos
+0x09 (90%) na descarga real.
 """
 from __future__ import annotations
 
@@ -20,8 +22,12 @@ from . import protocol as P
 from .transport import Candidate, HidrawTransport, find_candidates
 
 # Opcodes perigosos documentados na família 25A7 (0x09=factory restore, 0x0D=reset receptor):
-# PROIBIDOS no caminho de bateria.
+# PROIBIDOS no caminho de bateria. Apenas 0x03 e 0x04 são permitidos como Feature 0x08.
 FORBIDDEN_BATTERY_OPCODES = (0x09, 0x0D)
+ALLOWED_BATTERY_OPCODES = (0x03, 0x04)
+
+CMD_GET_CONNECT_STATUS = 0x03
+CMD_GET_POWER = 0x04  # mesmo byte de P.OP_COMMIT (08 04 ... 49)
 
 SOURCE_BY_PID = {
     0xFAB0: "usb-c",
@@ -31,25 +37,31 @@ SOURCE_BY_PID = {
 STATUS_WIRED = 0x00
 STATUS_WIRELESS = 0x02
 
+DEFAULT_TIMEOUT = 1.5
 DEFAULT_RETRIES = 2
 RETRY_GAP = 0.1
 DEFAULT_LOW_THRESHOLD = 20
-DEFAULT_REARM_MARGIN = 10  # ajustado para granularidade de até 10% (use 5 se 5%)
+DEFAULT_REARM_MARGIN = 10  # ajustado para granularidade de 10% (use 5 se 5%)
 
 
 @dataclass(frozen=True)
 class BatteryStatus:
     percent: Optional[int]
     charging: bool
+    stale: bool
     source: str
-    stale: bool = False
+    updated_at: Optional[str] = None
     available: bool = True
     status_byte: Optional[int] = None
-    extra: Optional[tuple[int, int]] = None
+    raw_tx: Optional[str] = None
     raw_rx: Optional[str] = None
-    timestamp: Optional[str] = None
     device: Optional[str] = None
+    protocol: Optional[str] = None
     error: Optional[str] = None
+
+    @property
+    def timestamp(self) -> Optional[str]:
+        return self.updated_at
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -59,44 +71,137 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def _build_query_frame(opcode: int) -> bytes:
+    if opcode in FORBIDDEN_BATTERY_OPCODES or opcode not in ALLOWED_BATTERY_OPCODES:
+        raise ValueError(f"opcode 0x{opcode:02x} não permitido no módulo de bateria")
+    pkt = P._frame(opcode, 0, 0)
+    assert pkt[1] not in FORBIDDEN_BATTERY_OPCODES
+    return pkt
+
+
+QUERY_POWER = _build_query_frame(CMD_GET_POWER)          # 08 04 ... 49
+QUERY_CONNECT = _build_query_frame(CMD_GET_CONNECT_STATUS)  # 08 03 ... 4A
+
+
+# --- Parsers puros --------------------------------------------------------------
+def parse_get_power_reply(
+    data: bytes,
+    source: str,
+    *,
+    device: Optional[str] = None,
+    updated_at: Optional[str] = None,
+) -> BatteryStatus:
+    """Parser puro para 09 04 00 00 00 len pct_x10 charging ... cksum (17 bytes).
+
+    Escala x10 (0..10 -> 0..100%) marcada como PROVISÓRIA até validação em 90% (0x09).
+    byte[7] deve estar em {0, 1, 2}: 0 = não carregando; 1 ou 2 = carregando.
+    """
+    raw = bytes(data)
+    ts = updated_at or _now_iso()
+    if len(raw) < P.PACKET_SIZE:
+        raise ValueError(f"resposta 09 04 curta ({len(raw)} bytes, esperado {P.PACKET_SIZE})")
+    pkt = raw[:P.PACKET_SIZE]
+    if pkt[0] != P.REPORT_IN:
+        raise ValueError(f"report ID inesperado: 0x{pkt[0]:02x} (esperado 0x09)")
+    if pkt[1] != CMD_GET_POWER:
+        raise ValueError(f"comando inesperado: 0x{pkt[1]:02x} (esperado 0x04)")
+    if pkt[2] != 0x00:
+        raise ValueError(f"status != 0x00: 0x{pkt[2]:02x}")
+    if (sum(pkt) & 0xFF) != P.CHECKSUM_TARGET:
+        raise ValueError(f"checksum inválido (soma={sum(pkt) & 0xFF:#04x}, esperado 0x55)")
+
+    level_raw = pkt[6]
+    charging_raw = pkt[7]
+    if charging_raw not in (0, 1, 2):
+        raise ValueError(f"byte[7] de carregamento inválido: {charging_raw} (esperado 0, 1 ou 2)")
+    if level_raw > 10:
+        raise ValueError(f"nível fora da faixa provisória 0..10: {level_raw}")
+
+    return BatteryStatus(
+        percent=level_raw * 10,  # PROVISÓRIO: escala x10 (0..10 -> 0..100%)
+        charging=charging_raw in (1, 2),
+        stale=False,
+        source=source,
+        updated_at=ts,
+        available=True,
+        status_byte=pkt[2],
+        raw_tx=QUERY_POWER.hex(" "),
+        raw_rx=pkt.hex(" "),
+        device=device,
+        protocol="getpower04",
+    )
+
+
+def parse_connect_status_reply(data: bytes) -> dict:
+    """Parser puro para resposta 09 03 ... (GetConnectStatus, 17 bytes)."""
+    raw = bytes(data)
+    if len(raw) < P.PACKET_SIZE:
+        raise ValueError(f"resposta 09 03 curta ({len(raw)} bytes, esperado {P.PACKET_SIZE})")
+    pkt = raw[:P.PACKET_SIZE]
+    if pkt[0] != P.REPORT_IN:
+        raise ValueError(f"report ID inesperado: 0x{pkt[0]:02x} (esperado 0x09)")
+    if pkt[1] != CMD_GET_CONNECT_STATUS:
+        raise ValueError(f"comando inesperado: 0x{pkt[1]:02x} (esperado 0x03)")
+    if pkt[2] != 0x00:
+        raise ValueError(f"status != 0x00: 0x{pkt[2]:02x}")
+    if (sum(pkt) & 0xFF) != P.CHECKSUM_TARGET:
+        raise ValueError(f"checksum inválido (soma={sum(pkt) & 0xFF:#04x}, esperado 0x55)")
+
+    return {
+        "raw_rx": pkt.hex(" "),
+        "length": pkt[5],
+        "online_byte": pkt[6],
+        "online": pkt[6] == 1,
+        "checksum_ok": True,
+    }
+
+
+def parse_probe_0904_reply(data: bytes) -> dict:
+    """Compatibilidade para --probe: valida 09 04 e retorna detalhes brutos."""
+    st = parse_get_power_reply(data, "dongle-2.4g")
+    pkt = bytes.fromhex(st.raw_rx)
+    b6, b7 = pkt[6], pkt[7]
+    return {
+        "raw_rx": st.raw_rx,
+        "byte6": b6,
+        "byte7": b7,
+        "percent_direct": b6 if b6 <= 100 else None,
+        "percent_x10": b6 * 10 if b6 <= 10 else None,
+        "charging_candidate": b7,
+        "checksum_ok": True,
+    }
+
+
 def parse_battery_report(
     data: bytes,
     source: str,
     *,
     cached_percent: Optional[int] = None,
     device: Optional[str] = None,
-    timestamp: Optional[str] = None,
+    updated_at: Optional[str] = None,
 ) -> BatteryStatus:
-    """Parser puro para a resposta de 9 bytes do Feature Report 0x06 (25A7).
-
-    Layout: [06][00][status][pct][b4][b5][b6][b7][b8]
-      - status == 0x02: sem fio, na bateria (pct = raw[3])
-      - status == 0x00: cabo USB-C plugado (carregando; pct vem 00 -> usa cache, nunca "0%")
-      - outro status:   sinaliza mouse offline/indisponível (available=False, stale=True)
-    """
+    """Parser de fallback para Feature Report 0x06 (9 bytes)."""
     raw = bytes(data)
-    ts = timestamp or _now_iso()
+    ts = updated_at or _now_iso()
     if len(raw) < 6 or raw[0] != P.BATTERY_REPORT_ID or not any(raw):
         raise ValueError(f"resposta 0x06 inválida: {raw.hex(' ')}")
 
     status_byte = raw[2]
     raw_hex = raw[:P.BATTERY_REPORT_LEN].hex(" ")
-    extra = (raw[4], raw[5])
 
     if status_byte == STATUS_WIRED:
-        # Com cabo plugado o firmware envia zeros nos bytes de percentual; nunca exibir "0%".
         pct = raw[3] if raw[3] > 0 else cached_percent
         return BatteryStatus(
             percent=pct,
             charging=True,
-            source="usb-c",
             stale=(raw[3] == 0),
+            source="usb-c",
+            updated_at=ts,
             available=True,
             status_byte=status_byte,
-            extra=extra,
             raw_rx=raw_hex,
-            timestamp=ts,
             device=device,
+            protocol="feature6",
         )
 
     if status_byte == STATUS_WIRELESS:
@@ -106,28 +211,27 @@ def parse_battery_report(
         return BatteryStatus(
             percent=level,
             charging=False,
-            source=source,
             stale=False,
+            source=source,
+            updated_at=ts,
             available=True,
             status_byte=status_byte,
-            extra=extra,
             raw_rx=raw_hex,
-            timestamp=ts,
             device=device,
+            protocol="feature6",
         )
 
-    # Qualquer outro valor em byte[2] indica resposta não-online / offline do dongle.
     return BatteryStatus(
         percent=cached_percent,
         charging=False,
-        source=source,
         stale=True,
+        source=source,
+        updated_at=ts,
         available=False,
         status_byte=status_byte,
-        extra=extra,
         raw_rx=raw_hex,
-        timestamp=ts,
         device=device,
+        protocol="feature6",
         error=f"mouse offline/indisponível (status 0x{status_byte:02x})",
     )
 
@@ -148,8 +252,9 @@ def load_cached_status(path: Optional[str] = None) -> Optional[BatteryStatus]:
     try:
         with open(p, encoding="utf-8") as f:
             data = json.load(f)
-        if data.get("extra") is not None:
-            data["extra"] = tuple(data["extra"])
+        if "timestamp" in data and "updated_at" not in data:
+            data["updated_at"] = data.pop("timestamp")
+        data.pop("extra", None)
         return BatteryStatus(**data)
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return None
@@ -168,37 +273,40 @@ def save_cached_status(status: BatteryStatus, path: Optional[str] = None) -> Non
 
 
 CSV_HEADER = [
-    "timestamp", "device", "source", "status_byte",
-    "b3_pct", "b4", "b5", "b6", "b7", "b8",
-    "available", "stale", "charging", "percent", "raw_hex", "error",
+    "timestamp", "device", "source", "protocol", "status_byte",
+    "b3_or_b6", "b7_chg", "available", "stale", "charging", "percent",
+    "raw_tx", "raw_rx", "error",
 ]
 
 
 def append_battery_csv(csv_path: str, status: BatteryStatus) -> None:
-    """Registra uma amostra de bateria (com todos os bytes crus) em CSV."""
+    """Registra uma amostra de bateria em CSV (compatível com 09 04 e 0x06)."""
     os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
     raw_bytes = bytes.fromhex(status.raw_rx) if status.raw_rx else b""
-    padded = list(raw_bytes) + [None] * max(0, 9 - len(raw_bytes))
+    b_pct = ""
+    b_chg = ""
+    if status.protocol == "getpower04" and len(raw_bytes) >= 8:
+        b_pct, b_chg = raw_bytes[6], raw_bytes[7]
+    elif len(raw_bytes) >= 4:
+        b_pct = raw_bytes[3]
     exists = os.path.exists(csv_path) and os.path.getsize(csv_path) > 0
     with open(csv_path, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if not exists:
             w.writerow(CSV_HEADER)
         w.writerow([
-            status.timestamp or _now_iso(),
+            status.updated_at or _now_iso(),
             status.device or "",
             status.source,
+            status.protocol or "",
             f"0x{status.status_byte:02x}" if status.status_byte is not None else "",
-            padded[3] if padded[3] is not None else "",
-            padded[4] if padded[4] is not None else "",
-            padded[5] if padded[5] is not None else "",
-            f"0x{padded[6]:02x}" if padded[6] is not None else "",
-            f"0x{padded[7]:02x}" if padded[7] is not None else "",
-            f"0x{padded[8]:02x}" if padded[8] is not None else "",
+            b_pct,
+            b_chg,
             status.available,
             status.stale,
             status.charging,
             status.percent if status.percent is not None else "",
+            status.raw_tx or "",
             status.raw_rx or "",
             status.error or "",
         ])
@@ -235,7 +343,53 @@ class LowBatteryPolicy:
         return True
 
 
-# --- I/O via HidrawTransport (Report ID 0x06) -----------------------------------
+# --- I/O hidraw (08 04 principal, 0x06 fallback, 08 03 sondagem) ---------------
+def _drain_fd(fd: int) -> None:
+    while select.select([fd], [], [], 0)[0]:
+        try:
+            if not os.read(fd, 64):
+                break
+        except (BlockingIOError, OSError):
+            break
+
+
+def _query_feature_08_cmd(
+    path: str,
+    pkt: bytes,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> tuple[Optional[bytes], list[str]]:
+    assert pkt[1] not in FORBIDDEN_BATTERY_OPCODES
+    target_cmd = pkt[1]
+    t = HidrawTransport(path)
+    all_rx: list[str] = []
+    matched: Optional[bytes] = None
+    try:
+        _drain_fd(t.fd)
+        t.send_feature(pkt)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rem = max(0.0, deadline - time.monotonic())
+            data = t.read_report(min(0.05, rem))
+            if data:
+                all_rx.append(bytes(data).hex(" "))
+                if len(data) >= 2 and data[0] == P.REPORT_IN and data[1] == target_cmd:
+                    matched = bytes(data)
+                    break
+            inp = t.get_input_report(P.REPORT_IN, P.PACKET_SIZE)
+            if inp and any(inp) and len(inp) >= 2 and inp[0] == P.REPORT_IN and inp[1] == target_cmd:
+                all_rx.append(bytes(inp).hex(" "))
+                matched = bytes(inp)
+                break
+    finally:
+        t.close()
+    return matched, all_rx
+
+
+def _query_get_power(path: str, timeout: float = DEFAULT_TIMEOUT) -> Optional[bytes]:
+    matched, _ = _query_feature_08_cmd(path, QUERY_POWER, timeout=timeout)
+    return matched
+
+
 def _query_feature6(path: str) -> Optional[bytes]:
     t = HidrawTransport(path)
     try:
@@ -256,10 +410,10 @@ def _unavailable_status(
     return BatteryStatus(
         percent=last_good.percent if last_good else None,
         charging=False,
-        source=last_good.source if (last_good and source == "unknown") else source,
         stale=True,
+        source=last_good.source if (last_good and source == "unknown") else source,
+        updated_at=last_good.updated_at if last_good else _now_iso(),
         available=False,
-        timestamp=_now_iso(),
         device=device or (last_good.device if last_good else None),
         error=error,
     )
@@ -272,7 +426,6 @@ def _select_candidates(
     cands = list(candidates) if candidates is not None else find_candidates()
     if device is not None:
         return [c for c in cands if c.path == device]
-    # Prefere interface de config (Report 0x06) e prioriza cabo USB-C (0xFAB0) sobre dongle (0xFA7E)
     cands = [c for c in cands if c.has_config] or cands
     cands.sort(key=lambda c: (0 if c.pid == 0xFAB0 else 1, c.path))
     return cands
@@ -282,13 +435,15 @@ def read_battery_status(
     device: Optional[str] = None,
     *,
     retries: int = DEFAULT_RETRIES,
+    timeout: float = DEFAULT_TIMEOUT,
     last_good: Optional[BatteryStatus] = None,
     use_cache: bool = True,
     candidates: Optional[list[Candidate]] = None,
-    query_fn: Callable[[str], Optional[bytes]] = _query_feature6,
+    query_power_fn: Callable[[str, float], Optional[bytes]] = _query_get_power,
+    query_feat6_fn: Callable[[str], Optional[bytes]] = _query_feature6,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> BatteryStatus:
-    """Lê o Feature Report 0x06 do mouse 25A7; nunca lança exceção se offline."""
+    """Lê bateria usando 08 04 (09 04) como fonte principal e Report 0x06 como fallback."""
     if last_good is None and use_cache:
         last_good = load_cached_status()
     cached_pct = last_good.percent if last_good else None
@@ -302,23 +457,21 @@ def read_battery_status(
         )
         return _unavailable_status(msg, last_good=last_good, device=device)
 
-    last_error = "sem resposta ao Report 0x06"
+    last_error = "sem resposta"
     last_cand = cands[0]
     for cand in cands:
         last_cand = cand
         src = SOURCE_BY_PID.get(cand.pid, "unknown")
+        # 1) Fonte principal: 08 04 -> 09 04
         for attempt in range(max(1, retries)):
             try:
-                raw = query_fn(cand.path)
-                if raw is not None:
-                    st = parse_battery_report(
-                        raw, src, cached_percent=cached_pct, device=cand.path
-                    )
-                    # Só atualiza o cache de percentual em leitura sem fio válida (status 0x02)
-                    if st.available and not st.stale and st.percent is not None and use_cache:
+                raw04 = query_power_fn(cand.path, timeout)
+                if raw04 is not None:
+                    st = parse_get_power_reply(raw04, src, device=cand.path)
+                    if use_cache:
                         save_cached_status(st)
                     return st
-                last_error = "sem resposta ao Feature Report 0x06"
+                last_error = "sem resposta 09 04"
             except PermissionError:
                 last_error = f"sem permissão para {cand.path} (instale a regra udev)"
                 break
@@ -326,6 +479,21 @@ def read_battery_status(
                 last_error = str(e)
             if attempt + 1 < retries:
                 sleep_fn(RETRY_GAP)
+
+        # 2) Fallback: Report 0x06 (somente leitura)
+        try:
+            raw06 = query_feat6_fn(cand.path)
+            if raw06 is not None:
+                st = parse_battery_report(
+                    raw06, src, cached_percent=cached_pct, device=cand.path
+                )
+                if st.available and not st.stale and st.percent is not None and use_cache:
+                    save_cached_status(st)
+                return st
+        except PermissionError:
+            last_error = f"sem permissão para {cand.path} (instale a regra udev)"
+        except (OSError, ValueError) as e:
+            last_error = str(e)
 
     return _unavailable_status(
         last_error,
@@ -335,80 +503,19 @@ def read_battery_status(
     )
 
 
-# --- Sondagem controlada de 08 04 (reaproveita P.build_commit) ------------------
-PROBE_TIMEOUT = 1.5
-
-
-def parse_probe_0904_reply(data: bytes) -> dict:
-    """Valida e extrai candidatos de bateria de um Input Report 0x09 (17 bytes)."""
-    raw = bytes(data)
-    if len(raw) < P.PACKET_SIZE:
-        raise ValueError(f"resposta curta ({len(raw)} bytes, esperado {P.PACKET_SIZE})")
-    pkt = raw[:P.PACKET_SIZE]
-    if pkt[0] != P.REPORT_IN:
-        raise ValueError(f"report ID inesperado: 0x{pkt[0]:02x} (esperado 0x09)")
-    if pkt[1] != P.OP_COMMIT:
-        raise ValueError(f"comando inesperado: 0x{pkt[1]:02x} (esperado 0x04)")
-    if pkt[2] != 0x00:
-        raise ValueError(f"status != 0x00: 0x{pkt[2]:02x}")
-    if (sum(pkt) & 0xFF) != P.CHECKSUM_TARGET:
-        raise ValueError(f"checksum inválido (soma={sum(pkt) & 0xFF:#04x}, esperado 0x55)")
-
-    b6, b7 = pkt[6], pkt[7]
-    return {
-        "raw_rx": pkt.hex(" "),
-        "byte6": b6,
-        "byte7": b7,
-        "percent_direct": b6 if b6 <= 100 else None,
-        "percent_x10": b6 * 10 if b6 <= 10 else None,
-        "charging_candidate": b7,
-        "checksum_ok": True,
-    }
-
-
-def _drain_fd(fd: int) -> None:
-    while select.select([fd], [], [], 0)[0]:
-        try:
-            if not os.read(fd, 64):
-                break
-        except (BlockingIOError, OSError):
-            break
-
-
-def probe_battery_0804(device: Optional[str] = None, timeout: float = PROBE_TIMEOUT) -> dict:
-    """Envia apenas P.build_commit() (08 04 ... 49) via HIDIOCSFEATURE e aguarda 09 04."""
-    pkt = P.build_commit()
-    assert pkt[1] not in FORBIDDEN_BATTERY_OPCODES
+def _probe_cmd(opcode: int, device: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT) -> dict:
+    pkt = _build_query_frame(opcode)
     cands = _select_candidates(device, None)
     if not cands:
         return {"ok": False, "error": "mouse 25a7:fa7e/fab0 não encontrado", "tx_hex": pkt.hex(" ")}
-
     cand = cands[0]
     src = SOURCE_BY_PID.get(cand.pid, "unknown")
+    matched, all_rx = _query_feature_08_cmd(cand.path, pkt, timeout=timeout)
     t = HidrawTransport(cand.path)
-    all_rx: list[str] = []
-    matched: Optional[bytes] = None
     try:
-        _drain_fd(t.fd)
-        t.send_feature(pkt)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            rem = max(0.0, deadline - time.monotonic())
-            data = t.read_report(min(0.05, rem))
-            if data:
-                all_rx.append(bytes(data).hex(" "))
-                if len(data) >= 2 and data[0] == P.REPORT_IN and data[1] == P.OP_COMMIT:
-                    matched = bytes(data)
-                    break
-            inp = t.get_input_report(P.REPORT_IN, P.PACKET_SIZE)
-            if inp and any(inp) and len(inp) >= 2 and inp[0] == P.REPORT_IN and inp[1] == P.OP_COMMIT:
-                all_rx.append(bytes(inp).hex(" "))
-                matched = bytes(inp)
-                break
         feat6, _ = t.get_feature_report(P.BATTERY_REPORT_ID, P.BATTERY_REPORT_LEN)
     finally:
         t.close()
-
     res: dict = {
         "ok": False,
         "device": cand.path,
@@ -418,13 +525,21 @@ def probe_battery_0804(device: Optional[str] = None, timeout: float = PROBE_TIME
         "feature6_rx": feat6.hex(" ") if feat6 else None,
     }
     if matched is None:
-        res["error"] = f"sem resposta 09 04 em {timeout:.1f}s"
+        res["error"] = f"sem resposta 09 {opcode:02x} em {timeout:.1f}s"
         return res
     try:
-        parsed = parse_probe_0904_reply(matched)
+        parsed = parse_probe_0904_reply(matched) if opcode == CMD_GET_POWER else parse_connect_status_reply(matched)
         res["ok"] = True
         res["parsed"] = parsed
     except ValueError as e:
         res["rx_hex"] = matched.hex(" ")
         res["error"] = str(e)
     return res
+
+
+def probe_battery_0804(device: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT) -> dict:
+    return _probe_cmd(CMD_GET_POWER, device=device, timeout=timeout)
+
+
+def probe_connect_0803(device: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT) -> dict:
+    return _probe_cmd(CMD_GET_CONNECT_STATUS, device=device, timeout=timeout)

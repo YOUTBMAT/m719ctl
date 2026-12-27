@@ -55,7 +55,7 @@ def _battery_line(mouse):
 
 
 def _format_battery_status(st, show_raw=False):
-    ts = st.timestamp or ""
+    ts = st.updated_at or ""
     lines = []
     if not st.available:
         if st.percent is not None:
@@ -79,7 +79,7 @@ def _format_battery_status(st, show_raw=False):
     if show_raw:
         rx = st.raw_rx or "(sem resposta)"
         sb = f"0x{st.status_byte:02x}" if st.status_byte is not None else "-"
-        lines.append(f"[{ts}] RX: {rx}  dev={st.device or '-'}  status={sb}")
+        lines.append(f"[{ts}] RX: {rx}  dev={st.device or '-'}  proto={st.protocol or '-'}  status={sb}")
     return "\n".join(lines)
 
 
@@ -119,8 +119,12 @@ def _battery_once(args, csv_path=None):
 
 
 def cmd_battery(args, _mouse):
-    if args.probe:
-        res = B.probe_battery_0804(device=args.device)
+    if args.probe or args.probe_connect:
+        res = (
+            B.probe_connect_0803(device=args.device)
+            if args.probe_connect
+            else B.probe_battery_0804(device=args.device)
+        )
         if args.json:
             print(json.dumps(res, ensure_ascii=False))
         else:
@@ -131,7 +135,10 @@ def cmd_battery(args, _mouse):
                     print(f"RX[{i}]: {rx}")
             if res.get("ok"):
                 p = res["parsed"]
-                print(f"OK : checksum=0x55 | byte[6]={p['byte6']} (0-100: {p['percent_direct']}%, x10: {p['percent_x10']}%) | byte[7]={p['byte7']}")
+                if args.probe_connect:
+                    print(f"OK : checksum=0x55 | len={p['length']} | byte[6]={p['online_byte']} (online={p['online']})")
+                else:
+                    print(f"OK : checksum=0x55 | byte[6]={p['byte6']} (0-100: {p['percent_direct']}%, x10: {p['percent_x10']}%) | byte[7]={p['byte7']}")
             else:
                 print(f"ERR: {res.get('error')}")
             if res.get("feature6_rx"):
@@ -384,7 +391,9 @@ def build_parser():
     s.add_argument("--csv", metavar="ARQUIVO", help="salvar amostras em CSV (padrão no --watch)")
     s.add_argument("--no-csv", action="store_true", help="não salvar CSV ao usar --watch")
     s.add_argument("--probe", action="store_true",
-                   help="envia o mesmo frame de build_commit() (08 04) e aguarda 09 04 por 1.5s")
+                   help="envia 08 04 ... 49 e valida resposta 09 04")
+    s.add_argument("--probe-connect", action="store_true",
+                   help="envia 08 03 ... 4A (GetConnectStatus) e valida resposta 09 03")
     s.add_argument("--refresh", action="store_true",
                    help="experimental: reenvia os mesmos bytes antes de reler")
     s.set_defaults(fn=cmd_battery, needs_mouse=False)

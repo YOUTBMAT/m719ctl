@@ -104,11 +104,15 @@ Porém, nas **quatro** referências independentes da mesma família de chip Comp
 - **`0x04` é `GetPower`** (consulta de bateria);
 - **`WriteEEPROM` (`0x07`) tem efeito imediato** e não existe etapa de commit separada (`m693ctl/PROTOCOL.md`, `m913ctl/src/device.rs`).
 
-### Regra de segurança mantida no `m719ctl`
+### Regra de segurança e protocolo adotado no `m719ctl` (`25A7:FA7E/FAB0`)
 
-- **Nenhum frame novo (`0x03`, `0x04` etc.) é enviado ao mouse `25A7:FA7E/FAB0`** enquanto não houver captura `usbmon` do app oficial ou confirmação em duas fontes independentes na mesma família de PID (`FA7E/FAB0`).
-- Note-se também que `FA07/FA08` usa escala ×10 (`0..10`), enquanto `FA7B/FA7C` usa porcentagem inteira (`0..100`), reforçando a proibição de assumir comportamento entre PIDs diferentes sem evidência direta.
-- A leitura de bateria no `m719ctl` continua priorizando exclusivamente o **Report `0x06` (`HIDIOCGFEATURE`)** com `--watch --raw` e log CSV.
+- **Fonte principal (`08 04` → `09 04`):** confirmado em hardware real (`25a7:fa7e` e `25a7:fab0`):
+  - `TX`: `08 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 49`
+  - `RX`: `09 04 00 00 00 02 0a 00 00 00 00 00 00 00 00 00 3c` (dongle 100%, checksum `0x55`)
+  - No cabo (`25a7:fab0`), `byte[6]` mantém o nível e `byte[7] == 1` (`charging=True`).
+  - **Escala x10 (`0..10 → 0..100%`) marcada como PROVISÓRIA** até observarmos `0x09` (90%) na descarga real.
+- **Fallback:** Report `0x06` (`HIDIOCGFEATURE`), caso `09 04` falhe.
+- **Opcodes permitidos no módulo de bateria:** apenas `0x03` (`GetConnectStatus`, em sondagem) e `0x04` (`GetPower`). `0x09` e `0x0D` são **PROIBIDOS no código** e bloqueados por teste automatizado.
 
 ## 5. Timeouts, retries e repouso
 
