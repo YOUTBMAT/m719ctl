@@ -1,0 +1,12 @@
+[Unit]
+Description=Redragon M719 RGB PRO battery D-Bus service
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -m m719ctl.service
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

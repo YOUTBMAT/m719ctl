@@ -1,0 +1,11 @@
+.m719-battery-label {
+    padding-left: 4px;
+}
+
+.m719-battery-low {
+    color: #f57900;
+}
+
+.m719-battery-stale {
+    opacity: 0.55;
+}

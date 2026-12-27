@@ -12,6 +12,33 @@ do LED) antes de mexer em botões.
 
 ## Instalação
 
+### Fedora Silverblue / Workstation (GNOME, sem rpm-ostree)
+
+Instalação inteira em `~/.local` e `~/.config` (sem `sudo`):
+
+```sh
+sh packaging/install-user.sh
+```
+
+Para permissão no `/dev/hidraw*` (`TAG+="uaccess"` restrito a `25a7:fa7e` e `25a7:fab0`), rode os comandos impressos pelo script:
+
+```sh
+sudo install -m 0644 packaging/99-m719-fedora.rules /etc/udev/rules.d/99-m719-fedora.rules
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=hidraw --action=add
+```
+
+> **Nota (Wayland / GNOME Shell):** em Wayland, o GNOME Shell só descobre uma extensão nova depois de **sair da sessão e entrar novamente**. Após relogar, habilite se necessário com `gnome-extensions enable m719ctl-battery@youtbmat.github.io`.
+
+Para depurar o serviço e a extensão no Fedora:
+
+```sh
+journalctl --user -u m719ctl-battery
+journalctl -f -o cat /usr/bin/gnome-shell
+```
+
+### Linux Mint / Ubuntu
+
 ```sh
 sh packaging/install.sh      # regra udev (pede sudo) + atalho no menu + comando m719ctl
 # desconecte e reconecte o mouse/dongle (a permissão só vale depois disso)
@@ -45,7 +72,7 @@ Só o que você mudou é gravado. O botão de recarregar (canto superior esquerd
 | `polling 125\|250\|500\|1000` | polling rate |
 | `dpi-effect off\|on\|1\|2` | indicador de DPI (`on` mantém o modo atual) |
 | `backup` / `restore arq --yes` | salvar / restaurar |
-| `battery` | status de energia (provisório — ver "Limitações") |
+| `battery [--json] [--watch SEG] [--raw] [--csv ARQ]` | leitura de bateria (`08 04` principal, `0x06` fallback) e log CSV |
 | `raw-read 0xADDR N`, `list`, `gui`, `probe` | depuração, dispositivos, interface gráfica, sondagem |
 
 Globais: `--device /dev/hidrawN`, `--dry-run` (mostra os pacotes sem enviar), `--no-backup`.
@@ -53,12 +80,8 @@ Backups em `~/.local/share/m719ctl/backups/`.
 
 ## Limitações conhecidas
 
-- **Bateria**: `m719ctl battery` / aba de status da GUI. O firmware só atualiza esse
-  indicador em passos de 10% (mesmo comportamento do app oficial), então o número
-  arredonda pro múltiplo de 10 mais próximo. **Ainda não confirmado**: em testes reais o
-  valor ficou travado mesmo após uso prolongado — pode ser cache desde a última conexão.
-  Rode `m719ctl battery --refresh` para testar (reenvia os mesmos bytes e relê, pra ver
-  se força uma leitura nova) e veja `NOTAS-PROTOCOLO.md` para os detalhes.
+- **Bateria**: `m719ctl battery` lê via `08 04` (`GetPower`, escala `×10` provisória até validação em 90%) com fallback em Report `0x06` e detecção provisória de repouso via `08 03`. Veja [docs/battery-protocol.md](docs/battery-protocol.md).
+  Em sistemas com GNOME Shell 45+ (testado no 51.2), o serviço `m719ctl-battery.service` publica no D-Bus `org.m719ctl.Battery` e a extensão exibe o ícone + % ao lado dos quick settings (controlável na aba *Avançado* da GUI).
 - **Efeito Neon**: existe no app oficial, mas o código dele não foi confirmado; não é escrito.
 - **Macros, atalhos de teclado e teclas multimídia** nos botões: ainda não implementados.
 - Nomes dos botões *Disparo / DPI+ / DPI−* (índices 8, 10, 11) vêm das ações padrão e do
@@ -160,5 +183,7 @@ xvfb-run -a -s "-screen 0 760x640x24" python3 tests/gui_smoke.py
 ## Licença
 
 Licença [GPL-3.0-or-later](https://www.gnu.org/licenses/gpl-3.0.html). Os achados de outros
-projetos sobre a mesma família de chip (open-m711pro, m913-ctl) serviram de referência cruzada;
+projetos sobre a mesma família de chip (open-m711pro, m913-ctl,
+[redragon-battery-monitor](https://github.com/jean-devbr/redragon-battery-monitor) [MIT],
+m693ctl, Wireless-Device-Battery-Monitor) serviram de referência;
 o código deste projeto é original.
