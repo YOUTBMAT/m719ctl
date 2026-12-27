@@ -31,3 +31,10 @@ def test_service_set_show_in_top_bar_persists(tmp_path, monkeypatch):
     assert svc.show_in_top_bar is False
     assert C.load_config(cfg_file)["show_in_top_bar"] is False
     assert svc._props_dict()["ShowInTopBar"].unpack() is False
+
+
+def test_service_refresh_force_queues_when_busy():
+    svc = S.BatteryService(poll_seconds=60)
+    svc._refreshing = True
+    svc.refresh_async(force=True)
+    assert svc._refresh_queued is True

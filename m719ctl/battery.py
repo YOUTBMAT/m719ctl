@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import csv
 from dataclasses import asdict, dataclass
+import fcntl
 import json
+import logging
 import os
 import select
 import time
@@ -20,6 +22,8 @@ from typing import Callable, Optional
 
 from . import protocol as P
 from .transport import Candidate, HidrawTransport, find_candidates
+
+log = logging.getLogger("m719ctl.battery")
 
 # Opcodes perigosos documentados na família 25A7 (0x09=factory restore, 0x0D=reset receptor):
 # PROIBIDOS no caminho de bateria. Apenas 0x03 e 0x04 são permitidos como Feature 0x08.
@@ -350,6 +354,39 @@ class LowBatteryPolicy:
 
 
 # --- I/O hidraw (08 04 principal, 0x06 fallback, 08 03 sondagem) ---------------
+def _lock_path() -> str:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime):
+        return os.path.join(runtime, "m719ctl-hidraw.lock")
+    return f"/tmp/m719ctl-hidraw-{os.getuid()}.lock"
+
+
+class _HidrawLock:
+    """Serializa acesso ao hidraw entre processos via flock."""
+
+    def __init__(self):
+        self._fd: Optional[int] = None
+
+    def __enter__(self):
+        try:
+            self._fd = os.open(_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+        except OSError as e:
+            log.debug("flock indisponível: %s", e)
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
+        return self
+
+    def __exit__(self, *exc):
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
+
+
 def _drain_fd(fd: int) -> None:
     while select.select([fd], [], [], 0)[0]:
         try:
@@ -359,6 +396,19 @@ def _drain_fd(fd: int) -> None:
             break
 
 
+def _is_valid_09_reply(data: bytes, target_cmd: int) -> tuple[bool, str]:
+    if len(data) < P.PACKET_SIZE:
+        return False, f"tamanho={len(data)} (<{P.PACKET_SIZE})"
+    pkt = data[:P.PACKET_SIZE]
+    if pkt[0] != P.REPORT_IN:
+        return False, f"report_id=0x{pkt[0]:02x} (!=0x09)"
+    if pkt[1] != target_cmd:
+        return False, f"eco=0x{pkt[1]:02x} (!=0x{target_cmd:02x})"
+    if (sum(pkt) & 0xFF) != P.CHECKSUM_TARGET:
+        return False, f"checksum=0x{sum(pkt) & 0xFF:02x} (!=0x55)"
+    return True, "ok"
+
+
 def _query_feature_08_cmd(
     path: str,
     pkt: bytes,
@@ -366,29 +416,40 @@ def _query_feature_08_cmd(
 ) -> tuple[Optional[bytes], list[str]]:
     assert pkt[1] not in FORBIDDEN_BATTERY_OPCODES
     target_cmd = pkt[1]
-    t = HidrawTransport(path)
-    all_rx: list[str] = []
-    matched: Optional[bytes] = None
-    try:
-        _drain_fd(t.fd)
-        t.send_feature(pkt)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            rem = max(0.0, deadline - time.monotonic())
-            data = t.read_report(min(0.05, rem))
-            if data:
-                all_rx.append(bytes(data).hex(" "))
-                if len(data) >= 2 and data[0] == P.REPORT_IN and data[1] == target_cmd:
-                    matched = bytes(data)
-                    break
-            inp = t.get_input_report(P.REPORT_IN, P.PACKET_SIZE)
-            if inp and any(inp) and len(inp) >= 2 and inp[0] == P.REPORT_IN and inp[1] == target_cmd:
-                all_rx.append(bytes(inp).hex(" "))
-                matched = bytes(inp)
-                break
-    finally:
-        t.close()
-    return matched, all_rx
+    with _HidrawLock():
+        t = HidrawTransport(path)
+        all_rx: list[str] = []
+        matched: Optional[bytes] = None
+        try:
+            _drain_fd(t.fd)
+            t.send_feature(pkt)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                rem = max(0.0, deadline - time.monotonic())
+                data = t.read_report(min(0.05, rem))
+                if data:
+                    b = bytes(data)
+                    all_rx.append(b.hex(" "))
+                    ok, reason = _is_valid_09_reply(b, target_cmd)
+                    if ok:
+                        matched = b
+                        break
+                    log.info("RX descartado em %s (cmd=0x%02x): %s [%s]", path, target_cmd, reason, b.hex(" "))
+            if matched is None:
+                inp = t.get_input_report(P.REPORT_IN, P.PACKET_SIZE)
+                if inp and any(inp):
+                    b = bytes(inp)
+                    all_rx.append(b.hex(" "))
+                    ok, reason = _is_valid_09_reply(b, target_cmd)
+                    if ok:
+                        matched = b
+                    else:
+                        log.info("HIDIOCGINPUT descartado em %s (cmd=0x%02x): %s [%s]", path, target_cmd, reason, b.hex(" "))
+        finally:
+            t.close()
+        if matched is None:
+            log.info("timeout em %s aguardando resposta 09 %02x (%.1fs)", path, target_cmd, timeout)
+        return matched, all_rx
 
 
 def _query_get_power(path: str, timeout: float = DEFAULT_TIMEOUT) -> Optional[bytes]:
@@ -497,13 +558,17 @@ def read_battery_status(
     for cand in cands:
         last_cand = cand
         src = SOURCE_BY_PID.get(cand.pid, "unknown")
+        log.info("poll bateria: nó=%s vid:pid=%04x:%04x fonte=%s", cand.path, cand.vid, cand.pid, src)
 
         # 0) No dongle, checa 08 03 (confirmado: 1=acordado, 0=dormindo).
+        # No cabo USB-C (0xFAB0), o mouse está fisicamente conectado -> sempre acordado.
         if src == "dongle-2.4g" and query_connect_fn is not None:
             try:
                 raw03 = query_connect_fn(cand.path, timeout)
                 if raw03 is not None:
                     conn = parse_connect_status_reply(raw03)
+                    log.info("08 03 em %s: online=%s (byte6=%d) rx=[%s]",
+                             cand.path, conn["online"], conn["online_byte"], conn["raw_rx"])
                     if not conn["online"]:
                         if cached_pct is not None:
                             return BatteryStatus(
@@ -520,8 +585,6 @@ def read_battery_status(
                                 protocol="getconnect03",
                                 error="mouse dormindo",
                             )
-                        # Sem cache local: usa o último valor em cache do próprio dongle (08 04),
-                        # com stale=True e updated_at=None (desconhecido), sem gravar no cache local.
                         dongle_pct = None
                         dongle_rx = conn["raw_rx"]
                         try:
@@ -530,8 +593,10 @@ def read_battery_status(
                                 st04 = parse_get_power_reply(raw04_sleep, src, device=cand.path)
                                 dongle_pct = st04.percent
                                 dongle_rx = st04.raw_rx
+                                log.info("08 04 (cache dongle) em %s: %s%% rx=[%s]",
+                                         cand.path, dongle_pct, dongle_rx)
                         except (PermissionError, OSError, ValueError):
-                            pass
+                            log.exception("erro ao ler 08 04 em cache do dongle %s", cand.path)
                         return BatteryStatus(
                             percent=dongle_pct,
                             charging=False,
@@ -546,8 +611,10 @@ def read_battery_status(
                             protocol="getpower04-cached" if dongle_pct is not None else "getconnect03",
                             error="mouse dormindo",
                         )
+                else:
+                    log.info("08 03 em %s: sem resposta", cand.path)
             except (PermissionError, OSError, ValueError):
-                pass
+                log.exception("falha no 08 03 em %s", cand.path)
 
         # 1) Fonte principal: 08 04 -> 09 04
         for attempt in range(max(1, retries)):
@@ -555,15 +622,20 @@ def read_battery_status(
                 raw04 = query_power_fn(cand.path, timeout)
                 if raw04 is not None:
                     st = parse_get_power_reply(raw04, src, device=cand.path)
+                    log.info("08 04 em %s: %s%% charging=%s rx=[%s]",
+                             cand.path, st.percent, st.charging, st.raw_rx)
                     if use_cache:
                         save_cached_status(st)
                     return st
                 last_error = "sem resposta 09 04"
+                log.info("08 04 em %s (tentativa %d/%d): sem resposta", cand.path, attempt + 1, retries)
             except PermissionError:
                 last_error = f"sem permissão para {cand.path} (instale a regra udev)"
+                log.warning("%s", last_error)
                 break
             except (OSError, ValueError) as e:
                 last_error = str(e)
+                log.exception("erro no 08 04 em %s (tentativa %d/%d)", cand.path, attempt + 1, retries)
             if attempt + 1 < retries:
                 sleep_fn(RETRY_GAP)
 
@@ -574,13 +646,17 @@ def read_battery_status(
                 st = parse_battery_report(
                     raw06, src, cached_percent=cached_pct, device=cand.path
                 )
+                log.info("fallback 0x06 em %s: %s%% charging=%s stale=%s rx=[%s]",
+                         cand.path, st.percent, st.charging, st.stale, st.raw_rx)
                 if st.available and not st.stale and st.percent is not None and use_cache:
                     save_cached_status(st)
                 return st
         except PermissionError:
             last_error = f"sem permissão para {cand.path} (instale a regra udev)"
+            log.warning("%s", last_error)
         except (OSError, ValueError) as e:
             last_error = str(e)
+            log.exception("erro no fallback 0x06 em %s", cand.path)
 
     return _unavailable_status(
         last_error,

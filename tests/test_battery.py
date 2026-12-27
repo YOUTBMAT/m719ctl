@@ -281,3 +281,55 @@ def test_forbidden_opcodes_never_in_battery_path():
     for op in B.FORBIDDEN_BATTERY_OPCODES:
         with pytest.raises(ValueError):
             B._build_query_frame(op)
+
+
+def test_is_valid_09_reply_discards_crossed_or_corrupt_frames():
+    ok, _ = B._is_valid_09_reply(GETPOWER_WIRELESS_REAL, B.CMD_GET_POWER)
+    assert ok is True
+
+    # Eco errado (09 03 quando esperava 09 04) é descartado
+    ok_cross, reason_cross = B._is_valid_09_reply(GETCONNECT_SLEEP_REAL, B.CMD_GET_POWER)
+    assert ok_cross is False and "eco=" in reason_cross
+
+    # Checksum inválido é descartado
+    ok_ck, reason_ck = B._is_valid_09_reply(GETPOWER_WIRELESS_REAL[:-1] + b"\xff", B.CMD_GET_POWER)
+    assert ok_ck is False and "checksum=" in reason_ck
+
+    # Frame curto é descartado
+    ok_short, _ = B._is_valid_09_reply(GETPOWER_WIRELESS_REAL[:8], B.CMD_GET_POWER)
+    assert ok_short is False
+
+
+def test_usbc_skips_0803_and_uses_0804_directly():
+    cands = [Candidate("/dev/hidraw4", 0x25A7, 0xFAB0, True)]
+    st = B.read_battery_status(
+        candidates=cands,
+        use_cache=False,
+        query_connect_fn=lambda _p, _t: pytest.fail("cabo USB-C não deve depender de 08 03"),
+        query_power_fn=lambda _p, _t: _make_0904(8, 1),
+        sleep_fn=lambda _: None,
+    )
+    assert st.available is True
+    assert st.charging is True
+    assert st.percent == 80
+    assert st.source == "usb-c"
+
+
+def test_cli_battery_prefers_service_when_running(monkeypatch, capsys):
+    from m719ctl import service as S
+
+    svc_st = B.BatteryStatus(
+        percent=90, charging=False, stale=False, source="dongle-2.4g",
+        updated_at="2026-12-26T23:55:00", available=True, protocol="dbus",
+    )
+    monkeypatch.setattr(S, "query_service_battery", lambda refresh=True: svc_st)
+    monkeypatch.setattr(B, "read_battery_status", lambda **_kw: pytest.fail("não deve abrir hidraw quando serviço responde"))
+    assert cli.main(["battery"]) == 0
+    assert "90%" in capsys.readouterr().out
+
+
+def test_cli_doctor_runs(monkeypatch, capsys):
+    monkeypatch.setattr("m719ctl.cli.find_candidates", lambda: [])
+    assert cli.main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "systemd --user" in out and "hidraw" in out and "D-Bus" in out

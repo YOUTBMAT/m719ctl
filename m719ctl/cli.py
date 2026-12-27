@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import argparse
 import json
+import os
+import subprocess
 import sys
 import time
 
 from . import __version__
 from . import battery as B
+from . import config as C
 from . import protocol as P
 from .device import Mouse, MouseError, NoReply
 from .transport import find_candidates
@@ -117,7 +120,15 @@ def _battery_once(args, csv_path=None):
             print(f"Depois do nudge: igual (raw: {depois['raw']}) — o nudge não mudou nada")
         return 0
 
-    st = B.read_battery_status(device=args.device)
+    st = None
+    if not args.raw and not csv_path and not args.device:
+        try:
+            from . import service as S
+            st = S.query_service_battery(refresh=True)
+        except Exception:
+            st = None
+    if st is None:
+        st = B.read_battery_status(device=args.device)
     if csv_path:
         B.append_battery_csv(csv_path, st)
     if args.json:
@@ -326,6 +337,59 @@ def cmd_probe(args, _mouse):
     return 0
 
 
+def cmd_service(args, _mouse):
+    from . import service as S
+    return S.main(["--debug"] if args.debug else [])
+
+
+def cmd_doctor(_args, _mouse):
+    print("== systemd --user (m719ctl-battery.service) ==")
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "m719ctl-battery.service"],
+            capture_output=True, text=True, timeout=3,
+        )
+        print(f"  estado: {res.stdout.strip() or res.stderr.strip()}")
+    except Exception as e:
+        print(f"  erro ao consultar systemd: {e}")
+
+    print("\n== Nós hidraw (25a7:fa7e / 25a7:fab0) ==")
+    cands = find_candidates()
+    if not cands:
+        print("  nenhum nó encontrado")
+    for c in cands:
+        rw = os.access(c.path, os.R_OK | os.W_OK)
+        print(f"  {c}  rw={'ok' if rw else 'SEM PERMISSÃO'}")
+
+    print("\n== D-Bus (org.m719ctl.Battery) ==")
+    try:
+        from gi.repository import Gio, GLib
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        owned = bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "NameHasOwner", GLib.Variant("(s)", ("org.m719ctl.Battery",)),
+            GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE, 500, None,
+        ).unpack()[0]
+        print(f"  ativo: {owned}")
+        if owned:
+            props = bus.call_sync(
+                "org.m719ctl.Battery", "/org/m719ctl/Battery",
+                "org.freedesktop.DBus.Properties", "GetAll",
+                GLib.Variant("(s)", ("org.m719ctl.Battery",)),
+                GLib.VariantType("(a{sv})"), Gio.DBusCallFlags.NONE, 1000, None,
+            ).unpack()[0]
+            for k, v in props.items():
+                print(f"  {k}: {v}")
+    except Exception as e:
+        print(f"  erro D-Bus: {e}")
+
+    print("\n== Config e cache ==")
+    print(f"  config: {C.config_path()} -> {C.load_config()}")
+    cached = B.load_cached_status()
+    print(f"  cache : {B.cache_path()} -> {cached}")
+    return 0
+
+
 def cmd_gui(args, _mouse):
     try:
         from .gui import main as gui_main
@@ -415,6 +479,12 @@ def build_parser():
     s.set_defaults(fn=cmd_button)
 
     sub.add_parser("gui", help="abrir a interface gráfica").set_defaults(fn=cmd_gui, needs_mouse=False)
+
+    s = sub.add_parser("service", help="executar o serviço D-Bus de bateria")
+    s.add_argument("--debug", action="store_true", help="log detalhado em foreground")
+    s.set_defaults(fn=cmd_service, needs_mouse=False)
+
+    sub.add_parser("doctor", help="diagnosticar serviço, nós hidraw e D-Bus").set_defaults(fn=cmd_doctor, needs_mouse=False)
 
     s = sub.add_parser("probe", help="diagnóstico somente leitura para achar dados não mapeados (ex.: bateria)")
     s.add_argument("--max-report", type=int, default=20, help="maior Report ID a tentar (padrão 20)")

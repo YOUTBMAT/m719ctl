@@ -11,6 +11,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 from . import battery as B  # noqa: E402
 from . import config as C  # noqa: E402
 from . import protocol as P  # noqa: E402
+from . import service as S  # noqa: E402
 from .device import Mouse, NoDevice  # noqa: E402
 
 EFFECT_ITEMS = [("steady", "Cor fixa"), ("breathing", "Respiração"),
@@ -250,22 +251,7 @@ class MainWindow(Gtk.Window):
             C.save_config(cfg)
         except OSError:
             pass
-        try:
-            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            bus.call(
-                "org.m719ctl.Battery",
-                "/org/m719ctl/Battery",
-                "org.m719ctl.Battery",
-                "SetShowInTopBar",
-                GLib.Variant("(b)", (show,)),
-                None,
-                Gio.DBusCallFlags.NONE,
-                1000,
-                None,
-                None,
-            )
-        except Exception:
-            pass
+        S.set_service_show_in_top_bar(show)
 
     def _on_infobar(self, bar, response):
         bar.hide()
@@ -360,16 +346,20 @@ class MainWindow(Gtk.Window):
             self.battery_label.set_text(f"{st.percent}%")
             ctx.remove_class("dim-label")
 
+    def _read_battery(self):
+        st = S.query_service_battery(refresh=True)
+        return st if st is not None else B.read_battery_status()
+
     def reload(self):
         def work():
             cfg = P.decode_config(self._ensure_mouse().snapshot())
-            cfg["_battery"] = B.read_battery_status()
+            cfg["_battery"] = self._read_battery()
             return cfg
         self._run(work, lambda cfg: (self.populate(cfg), self.status.set_text("Configuração lida do mouse")),
                   "Lendo o mouse…")
 
     def reload_battery(self):
-        self._run(B.read_battery_status, lambda st: (self._update_battery_ui(st), self.status.set_text("Bateria atualizada")),
+        self._run(self._read_battery, lambda st: (self._update_battery_ui(st), self.status.set_text("Bateria atualizada")),
                   "Lendo bateria…")
 
     def populate(self, cfg):

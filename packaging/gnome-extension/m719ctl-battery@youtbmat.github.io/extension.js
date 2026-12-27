@@ -37,19 +37,20 @@ const IFACE_XML = `
 
 const BatteryProxy = Gio.DBusProxy.makeProxyWrapper(IFACE_XML);
 
-function formatAge(isoStr) {
+function formatAgeAndTime(isoStr) {
     if (!isoStr)
-        return 'há ? min';
+        return 'último valor conhecido';
     const dt = GLib.DateTime.new_from_iso8601(isoStr, GLib.TimeZone.new_local());
     if (!dt)
-        return 'há ? min';
+        return 'último valor conhecido';
     const now = GLib.DateTime.new_now_local();
     const mins = Math.max(0, Math.floor(now.difference(dt) / 60000000));
+    const hhmm = dt.format('%H:%M');
     if (mins < 1)
-        return 'agora';
+        return `agora (${hhmm})`;
     if (mins < 60)
-        return `há ${mins} min`;
-    return `há ${Math.floor(mins / 60)} h`;
+        return `há ${mins} min (${hhmm})`;
+    return `há ${Math.floor(mins / 60)} h (${hhmm})`;
 }
 
 export default class M719BatteryExtension extends Extension {
@@ -75,8 +76,10 @@ export default class M719BatteryExtension extends Extension {
 
         this._refreshItem = new PopupMenu.PopupMenuItem('Atualizar agora');
         this._refreshConnId = this._refreshItem.connect('activate', () => {
-            if (this._proxy)
+            if (this._proxy) {
+                this._statusItem.label.text = 'Atualizando…';
                 this._proxy.RefreshRemote(() => {});
+            }
         });
         this._indicator.menu.addMenuItem(this._refreshItem);
 
@@ -91,9 +94,8 @@ export default class M719BatteryExtension extends Extension {
         });
         this._indicator.menu.addMenuItem(this._openItem);
 
-        // Oculto até o serviço D-Bus responder com ShowInTopBar=true
-        this._indicator.visible = false;
         Main.panel.addToStatusArea(this.uuid, this._indicator, 0, 'right');
+        this._setIndicatorVisible(false);
 
         this._proxy = new BatteryProxy(
             Gio.DBus.session,
@@ -108,33 +110,54 @@ export default class M719BatteryExtension extends Extension {
             }
         );
 
-        this._changedId = this._proxy.connectSignal('Changed', () => this._syncFromProxy());
+        this._changedId = this._proxy.connectSignal('Changed', (_proxy, _sender, params) => {
+            const [pct, charging, available, stale, lastUpdate, showInTopBar] = params;
+            this._applyState(pct, charging, available, stale, lastUpdate, showInTopBar);
+        });
         this._propsId = this._proxy.connect('g-properties-changed', () => this._syncFromProxy());
         this._ownerId = this._proxy.connect('notify::g-name-owner', () => this._syncFromProxy());
+
+        // Atualiza texto relativo ("há X min") a cada 30 s mesmo sem sinal D-Bus
+        this._ageTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 30, () => {
+            this._syncFromProxy();
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _setIndicatorVisible(visible) {
+        if (!this._indicator)
+            return;
+        this._indicator.visible = visible;
+        if (this._indicator.container)
+            this._indicator.container.visible = visible;
     }
 
     _syncFromProxy() {
         if (!this._indicator || !this._proxy)
             return;
-
         if (!this._proxy.g_name_owner) {
-            this._indicator.visible = false;
+            this._setIndicatorVisible(false);
+            return;
+        }
+        this._applyState(
+            Number(this._proxy.Percent),
+            Boolean(this._proxy.Charging),
+            Boolean(this._proxy.Available),
+            Boolean(this._proxy.Stale),
+            String(this._proxy.LastUpdate || ''),
+            Boolean(this._proxy.ShowInTopBar),
+        );
+    }
+
+    _applyState(pct, charging, available, stale, lastUpdate, showInTopBar) {
+        if (!this._indicator)
+            return;
+        if (!showInTopBar) {
+            this._setIndicatorVisible(false);
             return;
         }
 
-        const show = Boolean(this._proxy.ShowInTopBar);
-        if (!show) {
-            this._indicator.visible = false;
-            return;
-        }
-
-        this._indicator.visible = true;
-        const pct = Number(this._proxy.Percent);
-        const charging = Boolean(this._proxy.Charging);
-        const available = Boolean(this._proxy.Available);
-        const stale = Boolean(this._proxy.Stale);
-        const lastUpdate = String(this._proxy.LastUpdate || '');
-
+        this._setIndicatorVisible(true);
         this._box.remove_style_class_name('m719-battery-low');
         this._box.remove_style_class_name('m719-battery-stale');
 
@@ -152,15 +175,14 @@ export default class M719BatteryExtension extends Extension {
             : `battery-level-${level}-symbolic`;
         this._label.text = `${pct}%`;
 
+        const ageText = formatAgeAndTime(lastUpdate);
         if (stale || !available) {
             this._box.add_style_class_name('m719-battery-stale');
-            this._statusItem.label.text = lastUpdate
-                ? `Dormindo · ${formatAge(lastUpdate)}`
-                : 'Dormindo (último valor conhecido)';
+            this._statusItem.label.text = `Dormindo · ${ageText}`;
         } else if (charging) {
-            this._statusItem.label.text = `Carregando · ${formatAge(lastUpdate)}`;
+            this._statusItem.label.text = `Carregando · ${ageText}`;
         } else {
-            this._statusItem.label.text = `Última leitura: ${formatAge(lastUpdate)}`;
+            this._statusItem.label.text = `Última leitura: ${ageText}`;
         }
 
         if (!charging && pct <= 20)
@@ -168,6 +190,10 @@ export default class M719BatteryExtension extends Extension {
     }
 
     disable() {
+        if (this._ageTimerId) {
+            GLib.source_remove(this._ageTimerId);
+            this._ageTimerId = 0;
+        }
         if (this._proxy) {
             if (this._changedId)
                 this._proxy.disconnectSignal(this._changedId);

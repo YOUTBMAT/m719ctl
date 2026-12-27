@@ -2,6 +2,7 @@
 """Serviço de usuário D-Bus (org.m719ctl.Battery) para polling da bateria."""
 from __future__ import annotations
 
+import argparse
 import logging
 import sys
 import threading
@@ -75,8 +76,91 @@ def send_low_battery_notification(connection: Gio.DBusConnection, percent: int) 
             None,
             None,
         )
-    except Exception as e:
-        log.debug("falha ao enviar notificação: %s", e)
+    except Exception:
+        log.exception("falha ao enviar notificação")
+
+
+def _status_from_props(props: dict) -> B.BatteryStatus:
+    pct = int(props.get("Percent", -1))
+    avail = bool(props.get("Available", False))
+    stale = bool(props.get("Stale", True))
+    last_upd = str(props.get("LastUpdate", "") or "") or None
+    return B.BatteryStatus(
+        percent=None if pct < 0 else pct,
+        charging=bool(props.get("Charging", False)),
+        stale=stale,
+        source=str(props.get("Source", "unknown")),
+        updated_at=last_upd,
+        available=avail,
+        protocol="dbus",
+        error="mouse dormindo" if (not avail and stale) else None,
+    )
+
+
+def query_service_battery(refresh: bool = True, wait_s: float = 2.0) -> Optional[B.BatteryStatus]:
+    """Consulta o serviço D-Bus se estiver ativo; retorna None se indisponível."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        has_owner = bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            GLib.Variant("(s)", (BUS_NAME,)),
+            GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NONE,
+            500,
+            None,
+        ).unpack()[0]
+        if not has_owner:
+            return None
+        if refresh:
+            bus.call_sync(
+                BUS_NAME,
+                OBJ_PATH,
+                IFACE_NAME,
+                "Refresh",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                int(wait_s * 1000),
+                None,
+            )
+            time.sleep(0.25)
+        res = bus.call_sync(
+            BUS_NAME,
+            OBJ_PATH,
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            GLib.Variant("(s)", (IFACE_NAME,)),
+            GLib.VariantType("(a{sv})"),
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        ).unpack()[0]
+        return _status_from_props(res)
+    except Exception:
+        return None
+
+
+def set_service_show_in_top_bar(show: bool) -> bool:
+    """Atualiza ShowInTopBar no serviço D-Bus; retorna True se o serviço respondeu."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync(
+            BUS_NAME,
+            OBJ_PATH,
+            IFACE_NAME,
+            "SetShowInTopBar",
+            GLib.Variant("(b)", (bool(show),)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+        return True
+    except Exception:
+        return False
 
 
 class BatteryService:
@@ -92,10 +176,11 @@ class BatteryService:
             charging=False,
             stale=True,
             source="unknown",
-            updated_at="",
+            updated_at=None,
             available=False,
         )
         self._refreshing = False
+        self._refresh_queued = False
         self._reg_id = 0
         self._owner_id = 0
         self._timer_id = 0
@@ -144,8 +229,8 @@ class BatteryService:
                     (IFACE_NAME, self._props_dict(), []),
                 ),
             )
-        except Exception as e:
-            log.debug("erro emitindo sinal D-Bus: %s", e)
+        except Exception:
+            log.exception("erro emitindo sinal D-Bus")
 
     def set_show_in_top_bar(self, show: bool) -> None:
         self.show_in_top_bar = bool(show)
@@ -153,20 +238,23 @@ class BatteryService:
         cfg["show_in_top_bar"] = self.show_in_top_bar
         try:
             C.save_config(cfg)
-        except OSError as e:
-            log.warning("não foi possível salvar config: %s", e)
+        except OSError:
+            log.exception("não foi possível salvar config")
+        log.info("ShowInTopBar -> %s", self.show_in_top_bar)
         self._emit_changed()
 
-    def refresh_async(self) -> None:
+    def refresh_async(self, force: bool = False) -> None:
         if self._refreshing:
+            if force:
+                self._refresh_queued = True
             return
         self._refreshing = True
 
         def worker():
             try:
                 st = B.read_battery_status()
-            except Exception as e:
-                log.warning("erro ao ler bateria: %s", e)
+            except Exception:
+                log.exception("exceção inesperada ao ler bateria")
                 st = self.status
             GLib.idle_add(self._on_refresh_done, st)
 
@@ -175,14 +263,22 @@ class BatteryService:
     def _on_refresh_done(self, st: B.BatteryStatus) -> bool:
         self._refreshing = False
         self.status = st
+        log.info(
+            "poll concluído: dev=%s src=%s proto=%s pct=%s chg=%s avail=%s stale=%s err=%s",
+            st.device, st.source, st.protocol, st.percent, st.charging, st.available, st.stale, st.error,
+        )
         self._emit_changed()
         if self.connection and self.policy.should_alert(st) and st.percent is not None:
             send_low_battery_notification(self.connection, st.percent)
+        if self._refresh_queued:
+            self._refresh_queued = False
+            self.refresh_async(force=False)
         return False
 
     def _on_method_call(self, _conn, _sender, _path, _iface, method, params, invocation):
         if method == "Refresh":
-            self.refresh_async()
+            log.info("D-Bus Refresh() chamado")
+            self.refresh_async(force=True)
             invocation.return_value(None)
         elif method == "SetShowInTopBar":
             (show,) = params.unpack()
@@ -212,7 +308,8 @@ class BatteryService:
             self._on_get_property,
             self._on_set_property,
         )
-        self.refresh_async()
+        log.info("serviço D-Bus registrado em %s %s", BUS_NAME, OBJ_PATH)
+        self.refresh_async(force=True)
         self._timer_id = GLib.timeout_add_seconds(self.poll_seconds, self._on_timer)
 
     def _on_timer(self) -> bool:
@@ -243,9 +340,12 @@ class BatteryService:
         return 0
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="m719ctl service")
+    ap.add_argument("--debug", action="store_true", help="log detalhado em foreground")
+    args = ap.parse_args(argv)
     logging.basicConfig(
-        level=logging.INFO,
+        level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s: %(message)s",
     )
     return BatteryService().run()
