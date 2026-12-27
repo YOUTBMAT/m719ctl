@@ -6,8 +6,10 @@ import gi
 
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
+from . import battery as B  # noqa: E402
+from . import config as C  # noqa: E402
 from . import protocol as P  # noqa: E402
 from .device import Mouse, NoDevice  # noqa: E402
 
@@ -84,11 +86,13 @@ class MainWindow(Gtk.Window):
         self.status = Gtk.Label(label="Pronto", xalign=0, ellipsize=3)
         
         bat_box = Gtk.Box(spacing=4)
+        self.battery_icon = Gtk.Image.new_from_icon_name("battery-missing-symbolic", Gtk.IconSize.MENU)
         self.battery_label = Gtk.Label(label="", xalign=1)
         self.battery_label.get_style_context().add_class("dim-label")
         bat_refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.MENU)
-        bat_refresh_btn.set_tooltip_text("Atualizar nível da bateria (o firmware do mouse pode manter valor em cache)")
+        bat_refresh_btn.set_tooltip_text("Atualizar nível da bateria")
         bat_refresh_btn.connect("clicked", lambda *_: self.reload_battery())
+        bat_box.pack_start(self.battery_icon, False, False, 0)
         bat_box.pack_start(self.battery_label, False, False, 0)
         bat_box.pack_start(bat_refresh_btn, False, False, 0)
 
@@ -209,6 +213,12 @@ class MainWindow(Gtk.Window):
             self.polling.append_text(f"{hz} Hz")
         grid.attach(self.polling, 1, 0, 1, 1)
         page.pack_start(grid, False, False, 0)
+        self.show_top_bar = Gtk.CheckButton(
+            label="Mostrar bateria na barra superior do sistema"
+        )
+        self.show_top_bar.set_active(bool(C.load_config().get("show_in_top_bar", True)))
+        self.show_top_bar.connect("toggled", self._on_top_bar_toggled)
+        page.pack_start(_pad(self.show_top_bar, 10), False, False, 0)
         backup = Gtk.Button(label="Salvar backup agora", halign=Gtk.Align.START)
         backup.connect("clicked", lambda *_: self.save_backup())
         page.pack_start(_pad(backup, 12), False, False, 0)
@@ -231,6 +241,31 @@ class MainWindow(Gtk.Window):
             spin.set_value(snapped)
             self._loading = False
         self._dpi_prev[i] = snapped
+
+    def _on_top_bar_toggled(self, btn):
+        show = bool(btn.get_active())
+        cfg = C.load_config()
+        cfg["show_in_top_bar"] = show
+        try:
+            C.save_config(cfg)
+        except OSError:
+            pass
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.call(
+                "org.m719ctl.Battery",
+                "/org/m719ctl/Battery",
+                "org.m719ctl.Battery",
+                "SetShowInTopBar",
+                GLib.Variant("(b)", (show,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+                None,
+            )
+        except Exception:
+            pass
 
     def _on_infobar(self, bar, response):
         bar.hide()
@@ -292,42 +327,54 @@ class MainWindow(Gtk.Window):
             self._backed_up = True
 
     # ---- carregar / popular -----------------------------------------------------------------
+    def _update_battery_ui(self, st):
+        if st is None:
+            self.battery_icon.set_from_icon_name("battery-missing-symbolic", Gtk.IconSize.MENU)
+            self.battery_label.set_text("indisponível")
+            self.battery_label.get_style_context().add_class("dim-label")
+            return
+        ctx = self.battery_label.get_style_context()
+        if st.percent is None:
+            self.battery_icon.set_from_icon_name(
+                "battery-good-charging-symbolic" if st.charging else "battery-missing-symbolic",
+                Gtk.IconSize.MENU,
+            )
+            self.battery_label.set_text("carregando" if st.charging else "indisponível")
+            ctx.add_class("dim-label")
+            return
+
+        level = max(0, min(100, (st.percent // 10) * 10))
+        suffix = "-charging-symbolic" if st.charging else "-symbolic"
+        self.battery_icon.set_from_icon_name(f"battery-level-{level}{suffix}", Gtk.IconSize.MENU)
+
+        if st.stale or not st.available:
+            age = B.format_age(st.updated_at)
+            self.battery_label.set_text(f"{st.percent}% (dormindo, {age})")
+            ctx.add_class("dim-label")
+        elif st.charging:
+            self.battery_label.set_text(f"{st.percent}% (carregando)")
+            ctx.remove_class("dim-label")
+        else:
+            self.battery_label.set_text(f"{st.percent}%")
+            ctx.remove_class("dim-label")
+
     def reload(self):
         def work():
             cfg = P.decode_config(self._ensure_mouse().snapshot())
-            try:
-                cfg["_battery"] = self.mouse.read_battery()
-            except Exception:
-                cfg["_battery"] = None
+            cfg["_battery"] = B.read_battery_status()
             return cfg
         self._run(work, lambda cfg: (self.populate(cfg), self.status.set_text("Configuração lida do mouse")),
                   "Lendo o mouse…")
 
     def reload_battery(self):
-        def work():
-            m = self._ensure_mouse()
-            return m.read_battery()
-        def done(bat):
-            if bat is None:
-                self.battery_label.set_text("")
-            elif bat["wired"]:
-                self.battery_label.set_text("🔌 com fio")
-            else:
-                self.battery_label.set_text(f"🔋 ~{bat['percent']}%")
-            self.status.set_text("Bateria atualizada")
-        self._run(work, done, "Lendo bateria…")
+        self._run(B.read_battery_status, lambda st: (self._update_battery_ui(st), self.status.set_text("Bateria atualizada")),
+                  "Lendo bateria…")
 
     def populate(self, cfg):
         self._loading = True
         try:
             self.loaded = cfg
-            bat = cfg.get("_battery")
-            if bat is None:
-                self.battery_label.set_text("")
-            elif bat["wired"]:
-                self.battery_label.set_text("🔌 com fio")
-            else:
-                self.battery_label.set_text(f"🔋 ~{bat['percent']}%")
+            self._update_battery_ui(cfg.get("_battery"))
             # botões
             self.loaded_buttons = {}
             for idx, _ in P.PHYSICAL_BUTTONS:
