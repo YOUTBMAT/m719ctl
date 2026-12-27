@@ -332,6 +332,21 @@ export default class M719BatteryExtension extends Extension {
             this._indicator.container.visible = visible;
     }
 
+    _setStaleVisual(isStale, reason) {
+        const widgets = [this._box, this._icon, this._label];
+        for (const w of widgets) {
+            if (!w)
+                continue;
+            if (isStale)
+                w.add_style_class_name('m719-battery-stale');
+            else
+                w.remove_style_class_name('m719-battery-stale');
+        }
+        if (this._box)
+            this._box.opacity = isStale ? 140 : 255;
+        console.log(`[m719ctl-battery] visual: stale=${isStale} opacity=${isStale ? 140 : 255} reason="${reason}"`);
+    }
+
     _render() {
         if (!this._indicator)
             return;
@@ -350,14 +365,13 @@ export default class M719BatteryExtension extends Extension {
         }
 
         this._setIndicatorVisible(true);
-        this._box.remove_style_class_name('m719-battery-stale');
         this._icon.remove_style_class_name('m719-battery-low');
         this._label.remove_style_class_name('m719-battery-low');
 
         if (!this._serviceOnline) {
             this._icon.gicon = this._mouseIcon;
             this._label.text = '--%';
-            this._box.add_style_class_name('m719-battery-stale');
+            this._setStaleVisual(true, 'service-offline');
             this._statusItem.label.text = 'Serviço parado';
             this._restartItem.visible = true;
             this._refreshItem.visible = false;
@@ -370,7 +384,7 @@ export default class M719BatteryExtension extends Extension {
         if (!Number.isFinite(pct) || pct < 0) {
             this._icon.gicon = this._mouseIcon;
             this._label.text = '--%';
-            this._box.add_style_class_name('m719-battery-stale');
+            this._setStaleVisual(true, 'no-reading');
             this._statusItem.label.text = 'Aguardando leitura';
             return;
         }
@@ -379,14 +393,17 @@ export default class M719BatteryExtension extends Extension {
         this._label.text = `${pct}%`;
 
         if (isSleeping) {
-            this._box.add_style_class_name('m719-battery-stale');
+            const reason = !available && stale ? 'offline+stale' : (!available ? 'not-available' : 'stale');
+            this._setStaleVisual(true, reason);
             this._statusItem.label.text = age.parsed
                 ? `Dormindo · ${age.text}`
                 : 'Dormindo · último valor conhecido';
-        } else if (charging) {
-            this._statusItem.label.text = `Carregando · ${age.text}`;
         } else {
-            this._statusItem.label.text = `Última leitura: ${age.text}`;
+            this._setStaleVisual(false, charging ? 'charging-fresh' : 'awake-fresh');
+            if (charging)
+                this._statusItem.label.text = `Carregando · ${age.text}`;
+            else
+                this._statusItem.label.text = `Última leitura: ${age.text}`;
         }
 
         if (!charging && pct <= 20) {
