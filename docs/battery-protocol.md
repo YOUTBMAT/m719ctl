@@ -74,13 +74,41 @@ Na referência, o fd é aberto com `O_RDWR | O_CLOEXEC` (`hidraw_transport.py:17
   - Sem fio neste host (`25a7:fa7e`, `/dev/hidraw1`): `06 00 02 64 64 64 c4 8b a3`
   - Com fio (`NOTAS-PROTOCOLO.md:77`): `06 00 00 00 00 00 c4 8b a3`
 
-## 4. Colisão de comando e segurança
+## 4. Tabela comparativa de opcodes (`25A7` e `3554`) e origem do `OP_COMMIT` no `m719ctl`
 
-- Em `m719ctl/protocol.py:17,67-68`, `build_commit()` gera **exatamente**
-  `08 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 49` (enviado por `HIDIOCSFEATURE`).
-- Na revisão `25A7:*`, esse pacote significa **OP_COMMIT** (aplicar configuração).
-- Na revisão `3554:*`, o mesmo pacote enviado por `os.write()` (Output report) significa **CMD_POWER** (ler bateria).
-- **Regra adotada no `m719ctl`:** o envio de `CMD_POWER` via `os.write()` é **restrito exclusivamente** a dispositivos `3554:F5D5` / `3554:F55E` cujo `report_descriptor` declare Report ID `0x08` com **Input e Output** (16 bytes). Dispositivos `25A7:*` usam somente leitura via `HIDIOCGFEATURE(0x06)`.
+Fontes comparadas (somente leitura, nenhum frame novo enviado ao mouse):
+- **m719ctl (`25A7:FA7E/FAB0`)**: [m719ctl/protocol.py](file:///var/home/youtbmat/Documentos/m719ctl/m719ctl/protocol.py) e [NOTAS-PROTOCOLO.md](file:///var/home/youtbmat/Documentos/m719ctl/NOTAS-PROTOCOLO.md) (análise estática do `OemDrv.exe` v3.1).
+- **m693ctl (`25A7:FA7B/FA7C`)**: `rajchauhan28/redragon-mouse-linux` (`PROTOCOL.md`, `m693/device.py`, `tests/test_battery.py`). Família mais próxima do `25A7:FA7E`.
+- **m913ctl (`25A7:FA07/FA08`)**: `valentin-baron/m913ctl` (`src/protocol.rs`, `src/device.rs`).
+- **Wireless-Device-Battery-Monitor (`25A7:FA07/FA08`)**: `krisgfx9/Wireless-Device-Battery-Monitor` (`docs/areson.md`, captura Windows do M915RGB-WL).
+- **redragon-battery-monitor (`3554:F5D5/F55E`)**: `jean-devbr/redragon-battery-monitor` (referência original, I/O via `os.write` no Report `0x08`).
+
+| Opcode (`byte[1]`) | `m719ctl` (`25A7:FA7E/FAB0`) | `m693ctl` (`25A7:FA7B/FA7C`) | `m913ctl` / `areson.md` (`25A7:FA07/FA08`) | `jean-devbr` (`3554:F5D5/F55E`) |
+|---|---|---|---|---|
+| `0x01` | "Handshake" (`0x4431B0`, não usado) | `CheckPsd` (nonce + CID/MID) | — | — |
+| `0x02` | "cmd 2" (não usado) | `TellDrvStatus(on)` (keepalive, evita standby ~20s) | `QUERY_SOFTWARE_RUNNING` (evita standby ~20s) | — |
+| `0x03` | "cmd 3" (não usado) | `GetConnectStatus` (local do receptor; `resp[5]=1` se ligado e acordado) | `QUERY_ONLINE` / `GetConnectStatus` (`1` = online) | — |
+| **`0x04`** | **`OP_COMMIT`** ("aplicar", `0x4434E0`) | **`GetPower`** (`resp[5]` = 0–100%, `resp[6]` = charging; receptor responde cache se offline) | **`GetPower`** (`resp[5]` = **0–10** ×10%, `resp[6]` = charging) | **`CMD_POWER`** (`os.write` 0x08; `resp[6]` = 0–100, `resp[7]` = charging, `resp[8:10]` = mV) |
+| `0x05` / `0x06` | — | Pareamento RF 2.4G (`fa7c` apenas; `fa7b` rejeita com `0x01`) | — | — |
+| `0x07` | `OP_WRITE` | `WriteEEPROM` (efeito imediato, sem commit) | `0x07` write (sem commit) | — |
+| `0x08` | `OP_READ` | `ReadEEPROM` | `0x08` read | — |
+| `0x09` | — | **PERIGO:** Factory restore (`0x411959`) | — | — |
+| `0x0A` | — | Evento não solicitado (DPI/perfil) | — | — |
+| `0x0D` | — | **PERIGO:** Reset receptor / troca banco | — | — |
+| `0x0E` / `0x10` | — | `GetCurProfile` / Set profile | — | — |
+
+### De onde o `m719ctl` tirou `08 04 = OP_COMMIT`?
+
+Em [NOTAS-PROTOCOLO.md](file:///var/home/youtbmat/Documentos/m719ctl/NOTAS-PROTOCOLO.md#L21), a análise estática do `OemDrv.exe` v3.1 encontrou a função `0x4434E0` enviando o opcode `0x04` (pacote `08 04 00 ... 49`) e **interpretou** essa chamada como `OP_COMMIT` ("aplicar configuração").
+Porém, nas **quatro** referências independentes da mesma família de chip Compx/Areson (`m693ctl`, `m913ctl`, `areson.md` e `redragon-battery-monitor`):
+- **`0x04` é `GetPower`** (consulta de bateria);
+- **`WriteEEPROM` (`0x07`) tem efeito imediato** e não existe etapa de commit separada (`m693ctl/PROTOCOL.md`, `m913ctl/src/device.rs`).
+
+### Regra de segurança mantida no `m719ctl`
+
+- **Nenhum frame novo (`0x03`, `0x04` etc.) é enviado ao mouse `25A7:FA7E/FAB0`** enquanto não houver captura `usbmon` do app oficial ou confirmação em duas fontes independentes na mesma família de PID (`FA7E/FAB0`).
+- Note-se também que `FA07/FA08` usa escala ×10 (`0..10`), enquanto `FA7B/FA7C` usa porcentagem inteira (`0..100`), reforçando a proibição de assumir comportamento entre PIDs diferentes sem evidência direta.
+- A leitura de bateria no `m719ctl` continua priorizando exclusivamente o **Report `0x06` (`HIDIOCGFEATURE`)** com `--watch --raw` e log CSV.
 
 ## 5. Timeouts, retries e repouso
 
