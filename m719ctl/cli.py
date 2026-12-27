@@ -59,10 +59,19 @@ def _format_battery_status(st, show_raw=False):
     lines = []
     if not st.available:
         if st.percent is not None:
-            lines.append(
-                f"[{ts}] Indisponível ({st.error}). Último valor em cache: "
-                f"{st.percent}% ({st.source})"
-            )
+            if st.error == "mouse dormindo" and not st.updated_at:
+                lines.append(
+                    f"[{ts or 'desconhecido'}] {st.percent}% — dormindo (último valor conhecido, {st.source})"
+                )
+            elif st.error == "mouse dormindo":
+                lines.append(
+                    f"[{ts}] {st.percent}% — dormindo ({B.format_age(st.updated_at)}, {st.source})"
+                )
+            else:
+                lines.append(
+                    f"[{ts}] Indisponível ({st.error}). Último valor em cache: "
+                    f"{st.percent}% ({st.source})"
+                )
         else:
             lines.append(f"[{ts}] Indisponível ({st.error}).")
     elif st.charging:

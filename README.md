@@ -80,7 +80,7 @@ Backups em `~/.local/share/m719ctl/backups/`.
 
 ## Limitações conhecidas
 
-- **Bateria**: `m719ctl battery` lê via `08 04` (`GetPower`, escala `×10` provisória até validação em 90%) com fallback em Report `0x06` e detecção provisória de repouso via `08 03`. Veja [docs/battery-protocol.md](docs/battery-protocol.md).
+- **Bateria**: `m719ctl battery` lê via `08 04` (`GetPower`, escala `×10` provisória até validação em 90%) com fallback em Report `0x06` e detecção de repouso confirmada via `08 03` (`1`=acordado, `0`=dormindo). Veja [docs/battery-protocol.md](docs/battery-protocol.md).
   Em sistemas com GNOME Shell 45+ (testado no 51.2), o serviço `m719ctl-battery.service` publica no D-Bus `org.m719ctl.Battery` e a extensão exibe o ícone + % ao lado dos quick settings (controlável na aba *Avançado* da GUI).
 - **Efeito Neon**: existe no app oficial, mas o código dele não foi confirmado; não é escrito.
 - **Macros, atalhos de teclado e teclas multimídia** nos botões: ainda não implementados.

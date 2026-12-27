@@ -135,7 +135,8 @@ def parse_get_power_reply(
 def parse_connect_status_reply(data: bytes) -> dict:
     """Parser puro para resposta 09 03 ... (GetConnectStatus, 17 bytes).
 
-    Semântica PROVISÓRIA: byte[6] deve estar em {0, 1}; online = (byte[6] == 1).
+    Confirmado em hardware (25a7:fa7e e 25a7:fab0): byte[6] em {0, 1};
+    1 = acordado/conectado, 0 = dormindo.
     """
     raw = bytes(data)
     if len(raw) < P.PACKET_SIZE:
@@ -156,7 +157,7 @@ def parse_connect_status_reply(data: bytes) -> dict:
         "raw_rx": pkt.hex(" "),
         "length": pkt[5],
         "online_byte": pkt[6],
-        "online": pkt[6] == 1,  # PROVISÓRIO até confirmação com hex do mouse acordado
+        "online": pkt[6] == 1,
         "checksum_ok": True,
     }
 
@@ -473,8 +474,10 @@ def read_battery_status(
 ) -> BatteryStatus:
     """Lê bateria usando 08 04 (09 04) como fonte principal e Report 0x06 como fallback.
 
-    Semântica PROVISÓRIA do 08 03 no dongle: se online=(byte[6]==1) for False,
-    marca stale=True e devolve o último valor salvo sem atualizar o cache.
+    No dongle, 08 03 confirma se o mouse está acordado (1) ou dormindo (0).
+    Se dormindo: usa o cache local; se não houver cache local, lê o último valor
+    em cache do próprio dongle (08 04) com stale=True e updated_at=None, sem gravar
+    no cache local.
     """
     if last_good is None and use_cache:
         last_good = load_cached_status()
@@ -495,25 +498,52 @@ def read_battery_status(
         last_cand = cand
         src = SOURCE_BY_PID.get(cand.pid, "unknown")
 
-        # 0) No dongle, checa 08 03 (PROVISÓRIO): se byte[6]==0, mouse está dormindo.
+        # 0) No dongle, checa 08 03 (confirmado: 1=acordado, 0=dormindo).
         if src == "dongle-2.4g" and query_connect_fn is not None:
             try:
                 raw03 = query_connect_fn(cand.path, timeout)
                 if raw03 is not None:
                     conn = parse_connect_status_reply(raw03)
                     if not conn["online"]:
+                        if cached_pct is not None:
+                            return BatteryStatus(
+                                percent=cached_pct,
+                                charging=False,
+                                stale=True,
+                                source=src,
+                                updated_at=last_good.updated_at if last_good else None,
+                                available=False,
+                                status_byte=0x00,
+                                raw_tx=QUERY_CONNECT.hex(" "),
+                                raw_rx=conn["raw_rx"],
+                                device=cand.path,
+                                protocol="getconnect03",
+                                error="mouse dormindo",
+                            )
+                        # Sem cache local: usa o último valor em cache do próprio dongle (08 04),
+                        # com stale=True e updated_at=None (desconhecido), sem gravar no cache local.
+                        dongle_pct = None
+                        dongle_rx = conn["raw_rx"]
+                        try:
+                            raw04_sleep = query_power_fn(cand.path, timeout)
+                            if raw04_sleep is not None:
+                                st04 = parse_get_power_reply(raw04_sleep, src, device=cand.path)
+                                dongle_pct = st04.percent
+                                dongle_rx = st04.raw_rx
+                        except (PermissionError, OSError, ValueError):
+                            pass
                         return BatteryStatus(
-                            percent=cached_pct,
+                            percent=dongle_pct,
                             charging=False,
                             stale=True,
                             source=src,
-                            updated_at=last_good.updated_at if last_good else _now_iso(),
+                            updated_at=None,
                             available=False,
                             status_byte=0x00,
                             raw_tx=QUERY_CONNECT.hex(" "),
-                            raw_rx=conn["raw_rx"],
+                            raw_rx=dongle_rx,
                             device=cand.path,
-                            protocol="getconnect03",
+                            protocol="getpower04-cached" if dongle_pct is not None else "getconnect03",
                             error="mouse dormindo",
                         )
             except (PermissionError, OSError, ValueError):

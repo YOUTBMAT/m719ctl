@@ -154,7 +154,9 @@ export default class M719BatteryExtension extends Extension {
 
         if (stale || !available) {
             this._box.add_style_class_name('m719-battery-stale');
-            this._statusItem.label.text = `Dormindo · ${formatAge(lastUpdate)}`;
+            this._statusItem.label.text = lastUpdate
+                ? `Dormindo · ${formatAge(lastUpdate)}`
+                : 'Dormindo (último valor conhecido)';
         } else if (charging) {
             this._statusItem.label.text = `Carregando · ${formatAge(lastUpdate)}`;
         } else {

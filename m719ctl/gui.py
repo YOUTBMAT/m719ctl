@@ -348,8 +348,10 @@ class MainWindow(Gtk.Window):
         self.battery_icon.set_from_icon_name(f"battery-level-{level}{suffix}", Gtk.IconSize.MENU)
 
         if st.stale or not st.available:
-            age = B.format_age(st.updated_at)
-            self.battery_label.set_text(f"{st.percent}% (dormindo, {age})")
+            if st.updated_at:
+                self.battery_label.set_text(f"{st.percent}% (dormindo, {B.format_age(st.updated_at)})")
+            else:
+                self.battery_label.set_text(f"{st.percent}% (dormindo, último valor conhecido)")
             ctx.add_class("dim-label")
         elif st.charging:
             self.battery_label.set_text(f"{st.percent}% (carregando)")

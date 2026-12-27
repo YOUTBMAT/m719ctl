@@ -133,6 +133,25 @@ def test_sleeping_dongle_marks_stale_and_does_not_overwrite_cache(tmp_path):
     assert st.updated_at == "2026-12-26T22:00:00"
 
 
+def test_sleeping_dongle_without_local_cache_uses_dongle_0804_without_saving(tmp_path, monkeypatch):
+    cache_file = str(tmp_path / "battery.json")
+    monkeypatch.setattr(B, "cache_path", lambda: cache_file)
+    cands = [Candidate("/dev/hidraw1", 0x25A7, 0xFA7E, True)]
+
+    st = B.read_battery_status(
+        candidates=cands,
+        use_cache=True,
+        query_connect_fn=lambda _p, _t: GETCONNECT_SLEEP_REAL,
+        query_power_fn=lambda _p, _t: _make_0904(7, 0),
+        sleep_fn=lambda _: None,
+    )
+    assert st.available is False
+    assert st.stale is True
+    assert st.percent == 70
+    assert st.updated_at is None
+    assert not (tmp_path / "battery.json").exists()
+
+
 def test_read_battery_uses_0804_primary_and_falls_back_to_0x06():
     cands = [Candidate("/dev/hidraw1", 0x25A7, 0xFA7E, True)]
 
