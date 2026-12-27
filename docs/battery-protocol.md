@@ -77,7 +77,7 @@ Na referência, o fd é aberto com `O_RDWR | O_CLOEXEC` (`hidraw_transport.py:17
 ## 4. Tabela comparativa de opcodes (`25A7` e `3554`) e origem do `OP_COMMIT` no `m719ctl`
 
 Fontes comparadas (somente leitura, nenhum frame novo enviado ao mouse):
-- **m719ctl (`25A7:FA7E/FAB0`)**: [m719ctl/protocol.py](file:///var/home/youtbmat/Documentos/m719ctl/m719ctl/protocol.py) e [NOTAS-PROTOCOLO.md](file:///var/home/youtbmat/Documentos/m719ctl/NOTAS-PROTOCOLO.md) (análise estática do `OemDrv.exe` v3.1).
+- **m719ctl (`25A7:FA7E/FAB0`)**: [m719ctl/protocol.py](../m719ctl/protocol.py) e [NOTAS-PROTOCOLO.md](../NOTAS-PROTOCOLO.md) (análise estática do `OemDrv.exe` v3.1).
 - **m693ctl (`25A7:FA7B/FA7C`)**: `rajchauhan28/redragon-mouse-linux` (`PROTOCOL.md`, `m693/device.py`, `tests/test_battery.py`). Família mais próxima do `25A7:FA7E`.
 - **m913ctl (`25A7:FA07/FA08`)**: `valentin-baron/m913ctl` (`src/protocol.rs`, `src/device.rs`).
 - **Wireless-Device-Battery-Monitor (`25A7:FA07/FA08`)**: `krisgfx9/Wireless-Device-Battery-Monitor` (`docs/areson.md`, captura Windows do M915RGB-WL).
@@ -99,7 +99,7 @@ Fontes comparadas (somente leitura, nenhum frame novo enviado ao mouse):
 
 ### De onde o `m719ctl` tirou `08 04 = OP_COMMIT`?
 
-Em [NOTAS-PROTOCOLO.md](file:///var/home/youtbmat/Documentos/m719ctl/NOTAS-PROTOCOLO.md#L21), a análise estática do `OemDrv.exe` v3.1 encontrou a função `0x4434E0` enviando o opcode `0x04` (pacote `08 04 00 ... 49`) e **interpretou** essa chamada como `OP_COMMIT` ("aplicar configuração").
+Em [NOTAS-PROTOCOLO.md](../NOTAS-PROTOCOLO.md#L21), a análise estática do `OemDrv.exe` v3.1 encontrou a função `0x4434E0` enviando o opcode `0x04` (pacote `08 04 00 ... 49`) e **interpretou** essa chamada como `OP_COMMIT` ("aplicar configuração").
 Porém, nas **quatro** referências independentes da mesma família de chip Compx/Areson (`m693ctl`, `m913ctl`, `areson.md` e `redragon-battery-monitor`):
 - **`0x04` é `GetPower`** (consulta de bateria);
 - **`WriteEEPROM` (`0x07`) tem efeito imediato** e não existe etapa de commit separada (`m693ctl/PROTOCOL.md`, `m913ctl/src/device.rs`).
@@ -110,7 +110,7 @@ Porém, nas **quatro** referências independentes da mesma família de chip Comp
   - `TX`: `08 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 49`
   - `RX`: `09 04 00 00 00 02 0a 00 00 00 00 00 00 00 00 00 3c` (dongle 100%, checksum `0x55`)
   - No cabo (`25a7:fab0`), `byte[6]` mantém o nível e `byte[7] == 1` (`charging=True`).
-  - **Escala x10 (`0..10 → 0..100%`) marcada como PROVISÓRIA** até observarmos `0x09` (90%) na descarga real.
+  - **Escala ×10 (`0..10 → 0..100%`) CONFIRMADA** em descarga real: observado `09 04 00 00 00 02 09 00 00 00 00 00 00 00 00 00 3d` (`byte[6]=0x09` → `90%`), batendo com o aplicativo oficial no Windows.
 - **Fallback:** Report `0x06` (`HIDIOCGFEATURE`), caso `09 04` falhe.
 - **Detecção de repouso (`08 03` → `09 03`, CONFIRMADA):** `GetConnectStatus` (`08 03 00 ... 4a`). Confirmado empiricamente no hardware:
   - No dongle (`25a7:fa7e`): `byte[6] == 1` com o mouse em uso/acordado e `byte[6] == 0` ~5–10 s após a última leitura acordada, sem voltar sozinho (checksums válidos); consultar `08 03` a cada 5 s **não** mantém o mouse acordado.
@@ -136,7 +136,7 @@ Porém, nas **quatro** referências independentes da mesma família de chip Comp
 
 ## 7. Dúvidas reais e achados empíricos no hardware (`25a7:fa7e` / `25a7:fab0`)
 
-1. **Confirmado no cabo USB-C (`25a7:fab0`):** no log [battery-watch.csv](file:///var/home/youtbmat/.local/share/m719ctl/battery-watch.csv), ao plugar o cabo o dispositivo apareceu em `/dev/hidraw4` retornando `06 00 00 00 00 00 c4 8b a3` (`status=0x00`, `b3..b5=0`).
+1. **Confirmado no cabo USB-C (`25a7:fab0`):** no log `~/.local/share/m719ctl/battery-watch.csv`, ao plugar o cabo o dispositivo apareceu em `/dev/hidraw4` retornando `06 00 00 00 00 00 c4 8b a3` (`status=0x00`, `b3..b5=0`).
 2. **Confirmado com mouse desligado no dongle (`25a7:fa7e`):** mesmo desligando o mouse na chave física, o dongle continuou respondendo `HIDIOCGFEATURE(0x06)` com o último valor em cache (`06 00 02 64 64 64 c4 8b a3`), sem erro e sem mudar o byte `[2]`. Ou seja, `0x06` lê o cache do dongle, não acorda nem consulta o mouse em tempo real.
 3. **Como detectar mouse desligado/dormindo no dongle (a testar):** uma leitura de memória de configuração somente leitura (`raw-read 0x00 2`, Report `0x08` + resposta `0x09`) consulta o mouse de fato pelo rádio 2.4 GHz; se falhar (`NoReply`), indica que o mouse está desligado ou em repouso (tornando o valor de `0x06` `stale`).
 4. **Em aberto:** acompanhar a descarga por mais horas para confirmar se `b3` cai em passos de 5% ou 10%, o papel de `b4`/`b5` e o significado de `c4 8b a3` (que não mudou nem no cabo nem no dongle).

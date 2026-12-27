@@ -8,3 +8,11 @@ dist/
 venv/
 *.log
 *.tmp
+*.pcap
+*.pcapng
+*.csv
+*.exe
+*.dll
+*.bin
+build.json
+config.json

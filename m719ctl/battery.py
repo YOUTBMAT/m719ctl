@@ -5,8 +5,15 @@ Fonte principal: comando 0x04 (GetPower: TX 08 04 ... 49 -> RX 09 04 ...).
 Fallback: Feature Report 0x06 (HIDIOCGFEATURE, somente leitura).
 Sondagem de conexão: comando 0x03 (GetConnectStatus: TX 08 03 ... 4A -> RX 09 03 ...).
 
-Aviso: a escala x10 (0..10 -> 0..100%) no 09 04 é PROVISÓRIA até observarmos
-0x09 (90%) na descarga real.
+Escala x10 (0..10 -> 0..100%) no 09 04 confirmada em hardware real:
+0x0a -> 100% e 0x09 (09 04 00 00 00 02 09 00 00 00 00 00 00 00 00 00 3d) -> 90%,
+batendo com o app oficial no Windows.
+
+Créditos de protocolo (reimplementação original, nenhum código copiado):
+- jean-devbr/redragon-battery-monitor (MIT)
+- rajchauhan28/redragon-mouse-linux (m693ctl)
+- valentin-baron/m913ctl
+- krisgfx9/Wireless-Device-Battery-Monitor (docs/areson.md)
 """
 from __future__ import annotations
 
@@ -97,7 +104,7 @@ def parse_get_power_reply(
 ) -> BatteryStatus:
     """Parser puro para 09 04 00 00 00 len pct_x10 charging ... cksum (17 bytes).
 
-    Escala x10 (0..10 -> 0..100%) marcada como PROVISÓRIA até validação em 90% (0x09).
+    Escala x10 (0..10 -> 0..100%) confirmada em hardware real (0x09 = 90%).
     byte[7] deve estar em {0, 1, 2}: 0 = não carregando; 1 ou 2 = carregando.
     """
     raw = bytes(data)
@@ -119,10 +126,10 @@ def parse_get_power_reply(
     if charging_raw not in (0, 1, 2):
         raise ValueError(f"byte[7] de carregamento inválido: {charging_raw} (esperado 0, 1 ou 2)")
     if level_raw > 10:
-        raise ValueError(f"nível fora da faixa provisória 0..10: {level_raw}")
+        raise ValueError(f"nível fora da faixa 0..10: {level_raw}")
 
     return BatteryStatus(
-        percent=level_raw * 10,  # PROVISÓRIO: escala x10 (0..10 -> 0..100%)
+        percent=level_raw * 10,
         charging=charging_raw in (1, 2),
         stale=False,
         source=source,
