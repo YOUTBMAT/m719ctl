@@ -65,9 +65,42 @@ def _pad(widget, top=0, bottom=0):
     return widget
 
 
+def _sync_gtk_theme(iface_settings, _key=None):
+    gtk_settings = Gtk.Settings.get_default()
+    if gtk_settings is None:
+        return
+    try:
+        scheme = iface_settings.get_string("color-scheme")
+    except Exception:
+        return
+    prefer_dark = scheme == "prefer-dark"
+    gtk_settings.set_property("gtk-application-prefer-dark-theme", prefer_dark)
+    log.info("tema do sistema: color-scheme=%s -> prefer-dark=%s", scheme, prefer_dark)
+
+
+def _bind_system_theme(owner):
+    try:
+        schema_src = Gio.SettingsSchemaSource.get_default()
+        schema = schema_src.lookup("org.gnome.desktop.interface", True) if schema_src else None
+        if schema is None or not schema.has_key("color-scheme"):
+            return None
+        iface = Gio.Settings.new("org.gnome.desktop.interface")
+        _sync_gtk_theme(iface)
+        hid = iface.connect("changed::color-scheme", _sync_gtk_theme)
+        owner._theme_settings = iface
+        owner._theme_handler_id = hid
+        return iface
+    except Exception as e:
+        log.debug("não foi possível vincular tema do sistema: %s", e)
+        return None
+
+
 class MainWindow(Gtk.Window):
     def __init__(self, opener=None, device=None):
         super().__init__(title="Redragon M719 RGB PRO")
+        self._theme_settings = None
+        self._theme_handler_id = 0
+        _bind_system_theme(self)
         self._device = device
         self._preferred_conn = C.load_config().get("preferred_connection", "usb-c")
         self.opener = opener or (lambda: Mouse.open(
