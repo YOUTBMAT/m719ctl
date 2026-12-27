@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Interface gráfica (GTK3 / PyGObject, já presente no Linux Mint)."""
 import logging
+from pathlib import Path
 import threading
 
 import gi
@@ -16,6 +17,15 @@ from . import service as S  # noqa: E402
 from .device import Mouse, NoDevice  # noqa: E402
 
 log = logging.getLogger("m719ctl.gui")
+
+_MOUSE_CHARGING_SVG = (
+    Path(__file__).resolve().parent.parent
+    / "packaging"
+    / "gnome-extension"
+    / "m719ctl-battery@youtbmat.github.io"
+    / "icons"
+    / "m719ctl-mouse-charging-symbolic.svg"
+)
 
 EFFECT_ITEMS = [("steady", "Cor fixa"), ("breathing", "Respiração"),
                 ("streaming", "Streaming (arco-íris)"), ("off", "Desligado")]
@@ -90,7 +100,7 @@ class MainWindow(Gtk.Window):
         self.status = Gtk.Label(label="Pronto", xalign=0, ellipsize=3)
         
         bat_box = Gtk.Box(spacing=4)
-        self.battery_icon = Gtk.Image.new_from_icon_name("battery-missing-symbolic", Gtk.IconSize.MENU)
+        self.battery_icon = Gtk.Image.new_from_icon_name("input-mouse-symbolic", Gtk.IconSize.MENU)
         self.battery_label = Gtk.Label(label="", xalign=1)
         self.battery_label.get_style_context().add_class("dim-label")
         bat_refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.MENU)
@@ -317,25 +327,30 @@ class MainWindow(Gtk.Window):
             self._backed_up = True
 
     # ---- carregar / popular -----------------------------------------------------------------
+    def _set_battery_icon(self, charging: bool):
+        if charging and _MOUSE_CHARGING_SVG.is_file():
+            gicon = Gio.FileIcon.new(Gio.File.new_for_path(str(_MOUSE_CHARGING_SVG)))
+            self.battery_icon.set_from_gicon(gicon, Gtk.IconSize.MENU)
+        else:
+            self.battery_icon.set_from_icon_name("input-mouse-symbolic", Gtk.IconSize.MENU)
+
     def _update_battery_ui(self, st):
         if st is None:
-            self.battery_icon.set_from_icon_name("battery-missing-symbolic", Gtk.IconSize.MENU)
+            self._set_battery_icon(False)
+            self.battery_icon.set_opacity(0.55)
             self.battery_label.set_text("indisponível")
             self.battery_label.get_style_context().add_class("dim-label")
             return
         ctx = self.battery_label.get_style_context()
         if st.percent is None:
-            self.battery_icon.set_from_icon_name(
-                "battery-good-charging-symbolic" if st.charging else "battery-missing-symbolic",
-                Gtk.IconSize.MENU,
-            )
+            self._set_battery_icon(st.charging)
+            self.battery_icon.set_opacity(1.0 if st.charging else 0.55)
             self.battery_label.set_text("carregando" if st.charging else "indisponível")
             ctx.add_class("dim-label")
             return
 
-        level = max(0, min(100, (st.percent // 10) * 10))
-        suffix = "-charging-symbolic" if st.charging else "-symbolic"
-        self.battery_icon.set_from_icon_name(f"battery-level-{level}{suffix}", Gtk.IconSize.MENU)
+        self._set_battery_icon(st.charging)
+        self.battery_icon.set_opacity(0.55 if (st.stale or not st.available) else 1.0)
 
         if st.stale or not st.available:
             if st.updated_at:

@@ -78,10 +78,19 @@ export default class M719BatteryExtension extends Extension {
         this._buildTag = this._readBuildTag();
         console.log(`[m719ctl-battery] enable() ${this._buildTag}`);
 
+        this._mouseIcon = Gio.ThemedIcon.new('input-mouse-symbolic');
+        const chargingSvgPath = GLib.build_filenamev([
+            this.path, 'icons', 'm719ctl-mouse-charging-symbolic.svg',
+        ]);
+        const chargingFile = Gio.File.new_for_path(chargingSvgPath);
+        this._chargingIcon = chargingFile.query_exists(null)
+            ? Gio.FileIcon.new(chargingFile)
+            : this._mouseIcon;
+
         this._indicator = new PanelMenu.Button(0.0, this.metadata.name, false);
         this._box = new St.BoxLayout({style_class: 'panel-status-menu-box'});
         this._icon = new St.Icon({
-            icon_name: 'battery-missing-symbolic',
+            gicon: this._mouseIcon,
             style_class: 'system-status-icon',
         });
         this._label = new St.Label({
@@ -287,21 +296,19 @@ export default class M719BatteryExtension extends Extension {
         }
 
         this._setIndicatorVisible(true);
-        this._box.remove_style_class_name('m719-battery-low');
         this._box.remove_style_class_name('m719-battery-stale');
+        this._icon.remove_style_class_name('m719-battery-low');
+        this._label.remove_style_class_name('m719-battery-low');
 
         if (pct < 0) {
-            this._icon.icon_name = charging ? 'battery-good-charging-symbolic' : 'battery-missing-symbolic';
+            this._icon.gicon = charging ? this._chargingIcon : this._mouseIcon;
             this._label.text = charging ? '…' : '--';
             this._box.add_style_class_name('m719-battery-stale');
             this._statusItem.label.text = charging ? 'Carregando' : 'Mouse indisponível';
             return;
         }
 
-        const level = Math.max(0, Math.min(100, Math.floor(pct / 10) * 10));
-        this._icon.icon_name = charging
-            ? `battery-level-${level}-charging-symbolic`
-            : `battery-level-${level}-symbolic`;
+        this._icon.gicon = charging ? this._chargingIcon : this._mouseIcon;
         this._label.text = `${pct}%`;
 
         if (isSleeping) {
@@ -315,8 +322,10 @@ export default class M719BatteryExtension extends Extension {
             this._statusItem.label.text = `Última leitura: ${age.text}`;
         }
 
-        if (!charging && pct <= 20)
-            this._box.add_style_class_name('m719-battery-low');
+        if (!charging && pct <= 20) {
+            this._icon.add_style_class_name('m719-battery-low');
+            this._label.add_style_class_name('m719-battery-low');
+        }
     }
 
     disable() {
@@ -345,6 +354,8 @@ export default class M719BatteryExtension extends Extension {
         this._box = null;
         this._icon = null;
         this._label = null;
+        this._mouseIcon = null;
+        this._chargingIcon = null;
         this._buildItem = null;
         this._statusItem = null;
         this._refreshItem = null;

@@ -38,6 +38,8 @@ sed "s|ExecStart=/usr/bin/python3 -m m719ctl.service|Environment=PYTHONPATH=$DIR
 cp "$HERE/gnome-extension/$EXT_UUID/metadata.json" "$EXT_DIR/"
 cp "$HERE/gnome-extension/$EXT_UUID/extension.js" "$EXT_DIR/"
 cp "$HERE/gnome-extension/$EXT_UUID/stylesheet.css" "$EXT_DIR/"
+mkdir -p "$EXT_DIR/icons"
+cp "$HERE/gnome-extension/$EXT_UUID/icons/"*.svg "$EXT_DIR/icons/"
 
 GIT_HASH="$(git -C "$DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 cat > "$EXT_DIR/build.json" <<BUILDJSON
