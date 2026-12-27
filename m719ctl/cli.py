@@ -119,6 +119,25 @@ def _battery_once(args, csv_path=None):
 
 
 def cmd_battery(args, _mouse):
+    if args.probe:
+        res = B.probe_battery_0804(device=args.device)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print(f"DEV: {res.get('device', '-')} ({res.get('source', '-')})")
+            print(f"TX : {res['tx_hex']}")
+            if res.get("all_rx"):
+                for i, rx in enumerate(res["all_rx"]):
+                    print(f"RX[{i}]: {rx}")
+            if res.get("ok"):
+                p = res["parsed"]
+                print(f"OK : checksum=0x55 | byte[6]={p['byte6']} (0-100: {p['percent_direct']}%, x10: {p['percent_x10']}%) | byte[7]={p['byte7']}")
+            else:
+                print(f"ERR: {res.get('error')}")
+            if res.get("feature6_rx"):
+                print(f"0x06: {res['feature6_rx']}")
+        return 0 if res.get("ok") else 2
+
     csv_path = args.csv
     if args.watch is not None:
         if args.watch <= 0:
@@ -364,6 +383,8 @@ def build_parser():
     s.add_argument("--raw", action="store_true", help="mostrar hex bruto com timestamp")
     s.add_argument("--csv", metavar="ARQUIVO", help="salvar amostras em CSV (padrão no --watch)")
     s.add_argument("--no-csv", action="store_true", help="não salvar CSV ao usar --watch")
+    s.add_argument("--probe", action="store_true",
+                   help="envia o mesmo frame de build_commit() (08 04) e aguarda 09 04 por 1.5s")
     s.add_argument("--refresh", action="store_true",
                    help="experimental: reenvia os mesmos bytes antes de reler")
     s.set_defaults(fn=cmd_battery, needs_mouse=False)

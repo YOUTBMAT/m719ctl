@@ -12,11 +12,16 @@ import csv
 from dataclasses import asdict, dataclass
 import json
 import os
+import select
 import time
 from typing import Callable, Optional
 
 from . import protocol as P
 from .transport import Candidate, HidrawTransport, find_candidates
+
+# Opcodes perigosos documentados na família 25A7 (0x09=factory restore, 0x0D=reset receptor):
+# PROIBIDOS no caminho de bateria.
+FORBIDDEN_BATTERY_OPCODES = (0x09, 0x0D)
 
 SOURCE_BY_PID = {
     0xFAB0: "usb-c",
@@ -328,3 +333,98 @@ def read_battery_status(
         device=last_cand.path,
         source=SOURCE_BY_PID.get(last_cand.pid, "unknown"),
     )
+
+
+# --- Sondagem controlada de 08 04 (reaproveita P.build_commit) ------------------
+PROBE_TIMEOUT = 1.5
+
+
+def parse_probe_0904_reply(data: bytes) -> dict:
+    """Valida e extrai candidatos de bateria de um Input Report 0x09 (17 bytes)."""
+    raw = bytes(data)
+    if len(raw) < P.PACKET_SIZE:
+        raise ValueError(f"resposta curta ({len(raw)} bytes, esperado {P.PACKET_SIZE})")
+    pkt = raw[:P.PACKET_SIZE]
+    if pkt[0] != P.REPORT_IN:
+        raise ValueError(f"report ID inesperado: 0x{pkt[0]:02x} (esperado 0x09)")
+    if pkt[1] != P.OP_COMMIT:
+        raise ValueError(f"comando inesperado: 0x{pkt[1]:02x} (esperado 0x04)")
+    if pkt[2] != 0x00:
+        raise ValueError(f"status != 0x00: 0x{pkt[2]:02x}")
+    if (sum(pkt) & 0xFF) != P.CHECKSUM_TARGET:
+        raise ValueError(f"checksum inválido (soma={sum(pkt) & 0xFF:#04x}, esperado 0x55)")
+
+    b6, b7 = pkt[6], pkt[7]
+    return {
+        "raw_rx": pkt.hex(" "),
+        "byte6": b6,
+        "byte7": b7,
+        "percent_direct": b6 if b6 <= 100 else None,
+        "percent_x10": b6 * 10 if b6 <= 10 else None,
+        "charging_candidate": b7,
+        "checksum_ok": True,
+    }
+
+
+def _drain_fd(fd: int) -> None:
+    while select.select([fd], [], [], 0)[0]:
+        try:
+            if not os.read(fd, 64):
+                break
+        except (BlockingIOError, OSError):
+            break
+
+
+def probe_battery_0804(device: Optional[str] = None, timeout: float = PROBE_TIMEOUT) -> dict:
+    """Envia apenas P.build_commit() (08 04 ... 49) via HIDIOCSFEATURE e aguarda 09 04."""
+    pkt = P.build_commit()
+    assert pkt[1] not in FORBIDDEN_BATTERY_OPCODES
+    cands = _select_candidates(device, None)
+    if not cands:
+        return {"ok": False, "error": "mouse 25a7:fa7e/fab0 não encontrado", "tx_hex": pkt.hex(" ")}
+
+    cand = cands[0]
+    src = SOURCE_BY_PID.get(cand.pid, "unknown")
+    t = HidrawTransport(cand.path)
+    all_rx: list[str] = []
+    matched: Optional[bytes] = None
+    try:
+        _drain_fd(t.fd)
+        t.send_feature(pkt)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rem = max(0.0, deadline - time.monotonic())
+            data = t.read_report(min(0.05, rem))
+            if data:
+                all_rx.append(bytes(data).hex(" "))
+                if len(data) >= 2 and data[0] == P.REPORT_IN and data[1] == P.OP_COMMIT:
+                    matched = bytes(data)
+                    break
+            inp = t.get_input_report(P.REPORT_IN, P.PACKET_SIZE)
+            if inp and any(inp) and len(inp) >= 2 and inp[0] == P.REPORT_IN and inp[1] == P.OP_COMMIT:
+                all_rx.append(bytes(inp).hex(" "))
+                matched = bytes(inp)
+                break
+        feat6, _ = t.get_feature_report(P.BATTERY_REPORT_ID, P.BATTERY_REPORT_LEN)
+    finally:
+        t.close()
+
+    res: dict = {
+        "ok": False,
+        "device": cand.path,
+        "source": src,
+        "tx_hex": pkt.hex(" "),
+        "all_rx": all_rx,
+        "feature6_rx": feat6.hex(" ") if feat6 else None,
+    }
+    if matched is None:
+        res["error"] = f"sem resposta 09 04 em {timeout:.1f}s"
+        return res
+    try:
+        parsed = parse_probe_0904_reply(matched)
+        res["ok"] = True
+        res["parsed"] = parsed
+    except ValueError as e:
+        res["rx_hex"] = matched.hex(" ")
+        res["error"] = str(e)
+    return res

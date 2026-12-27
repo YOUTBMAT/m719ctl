@@ -92,9 +92,9 @@ Fontes comparadas (somente leitura, nenhum frame novo enviado ao mouse):
 | `0x05` / `0x06` | — | Pareamento RF 2.4G (`fa7c` apenas; `fa7b` rejeita com `0x01`) | — | — |
 | `0x07` | `OP_WRITE` | `WriteEEPROM` (efeito imediato, sem commit) | `0x07` write (sem commit) | — |
 | `0x08` | `OP_READ` | `ReadEEPROM` | `0x08` read | — |
-| `0x09` | — | **PERIGO:** Factory restore (`0x411959`) | — | — |
+| `0x09` | — | **PROIBIDO no código:** Factory restore (`0x411959`) | — | — |
 | `0x0A` | — | Evento não solicitado (DPI/perfil) | — | — |
-| `0x0D` | — | **PERIGO:** Reset receptor / troca banco | — | — |
+| `0x0D` | — | **PROIBIDO no código:** Reset receptor / troca banco | — | — |
 | `0x0E` / `0x10` | — | `GetCurProfile` / Set profile | — | — |
 
 ### De onde o `m719ctl` tirou `08 04 = OP_COMMIT`?

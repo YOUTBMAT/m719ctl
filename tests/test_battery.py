@@ -176,3 +176,47 @@ def test_cli_wired_never_prints_zero_percent(monkeypatch, capsys):
     assert "Carregando (usb-c)" in out
     assert "90% (em cache)" in out
     assert " 0%" not in out
+
+
+def test_probe_0904_parser_valid_and_invalid():
+    from m719ctl import protocol as P
+
+    # Exemplo real estilo FA07 (escala x10: byte[6]=0x08 -> 80%)
+    pkt_x10 = bytes.fromhex("09 04 00 00 00 02 08 00 00 00 00 00 00 00 00 00 3e")
+    res = B.parse_probe_0904_reply(pkt_x10)
+    assert res["checksum_ok"] is True
+    assert res["byte6"] == 8
+    assert res["percent_direct"] == 8
+    assert res["percent_x10"] == 80
+    assert res["charging_candidate"] == 0
+
+    # Exemplo estilo FA7C (0-100 direto: byte[6]=35, byte[7]=1)
+    body = bytearray([0x09, 0x04, 0x00, 0x00, 0x00, 0x02, 35, 1] + [0] * 8)
+    pkt_100 = bytes(body) + bytes([P.checksum(body)])
+    res2 = B.parse_probe_0904_reply(pkt_100)
+    assert res2["percent_direct"] == 35
+    assert res2["percent_x10"] is None
+    assert res2["charging_candidate"] == 1
+
+    # Rejeições
+    with pytest.raises(ValueError):
+        B.parse_probe_0904_reply(pkt_x10[:10])
+    with pytest.raises(ValueError):
+        B.parse_probe_0904_reply(pkt_x10[:-1] + b"\xff")
+    bad_status = bytearray(pkt_x10)
+    bad_status[2] = 0x01
+    bad_status[16] = P.checksum(bad_status[:16])
+    with pytest.raises(ValueError):
+        B.parse_probe_0904_reply(bytes(bad_status))
+
+
+def test_forbidden_opcodes_never_in_battery_path():
+    from m719ctl import protocol as P
+
+    assert set(B.FORBIDDEN_BATTERY_OPCODES) == {0x09, 0x0D}
+    probe_pkt = P.build_commit()
+    assert probe_pkt[1] not in B.FORBIDDEN_BATTERY_OPCODES
+    # Garante que nenhuma constante de comando no módulo battery.py referencia 0x09 ou 0x0D
+    assert B.STATUS_WIRED not in B.FORBIDDEN_BATTERY_OPCODES
+    assert B.STATUS_WIRELESS not in B.FORBIDDEN_BATTERY_OPCODES
+    assert P.BATTERY_REPORT_ID not in B.FORBIDDEN_BATTERY_OPCODES
