@@ -15,6 +15,13 @@ from . import config as C  # noqa: E402
 from . import protocol as P  # noqa: E402
 from . import service as S  # noqa: E402
 from .device import Mouse, NoDevice  # noqa: E402
+from .transport import HidrawLock, discover_candidates, probe_node_open  # noqa: E402
+
+try:
+    gi.require_version("GUdev", "1.0")
+    from gi.repository import GUdev  # noqa: E402
+except (ImportError, ValueError):
+    GUdev = None
 
 log = logging.getLogger("m719ctl.gui")
 
@@ -59,13 +66,22 @@ def _pad(widget, top=0, bottom=0):
 
 
 class MainWindow(Gtk.Window):
-    def __init__(self, opener):
+    def __init__(self, opener=None, device=None):
         super().__init__(title="Redragon M719 RGB PRO")
-        self.opener = opener
+        self._device = device
+        self._preferred_conn = C.load_config().get("preferred_connection", "usb-c")
+        self.opener = opener or (lambda: Mouse.open(
+            self._device, log=log.info, preferred_type=self._preferred_conn
+        ))
         self.mouse = None
+        self._mouse_conn_type = None
         self.busy = False
         self._backed_up = False
         self._loading = False
+        self._conn_updating = False
+        self._hotplug_timer = 0
+        self._udev_client = None
+        self._last_cand_sig = None
         self.loaded = None
         self.set_default_size(620, 560)
 
@@ -75,6 +91,19 @@ class MainWindow(Gtk.Window):
         refresh.set_tooltip_text("Reler a configuração do mouse")
         refresh.connect("clicked", lambda *_: self.reload())
         header.pack_start(refresh)
+
+        self.conn_box = Gtk.Box(spacing=6)
+        self.conn_box.set_no_show_all(True)
+        conn_lbl = Gtk.Label(label="Conexão:")
+        self.conn_combo = Gtk.ComboBoxText()
+        self.conn_combo.append("usb-c", "Cabo USB-C")
+        self.conn_combo.append("dongle", "Dongle 2.4G")
+        self.conn_combo.connect("changed", self._on_conn_changed)
+        self.conn_box.pack_start(conn_lbl, False, False, 0)
+        self.conn_box.pack_start(self.conn_combo, False, False, 0)
+        self.conn_box.show_all()
+        self.conn_box.hide()
+        header.pack_end(self.conn_box)
         self.set_titlebar(header)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -97,7 +126,7 @@ class MainWindow(Gtk.Window):
 
         bar = Gtk.Box(spacing=8, margin=8)
         self.spinner = Gtk.Spinner()
-        self.status = Gtk.Label(label="Pronto", xalign=0, ellipsize=3)
+        self.status = Gtk.Label(label="Conectado: nenhum mouse", xalign=0, ellipsize=3)
         
         bat_box = Gtk.Box(spacing=4)
         self.battery_icon = Gtk.Image.new_from_icon_name("input-mouse-symbolic", Gtk.IconSize.MENU)
@@ -114,6 +143,9 @@ class MainWindow(Gtk.Window):
         bar.pack_start(self.status, True, True, 0)
         bar.pack_start(bat_box, False, False, 0)
         root.pack_start(bar, False, False, 0)
+
+        self._setup_hotplug()
+        self._sync_connection_selector()
 
     # ---- construção das abas --------------------------------------------------------
     def _page(self):
@@ -313,6 +345,9 @@ class MainWindow(Gtk.Window):
     def _finish(self, done, result, err):
         self._set_busy(False)
         if err is not None:
+            if isinstance(err, (OSError, NoDevice)):
+                self.close_mouse()
+                self.status.set_text("Conectado: nenhum mouse")
             self._error(err)
         else:
             self.infobar.hide()
@@ -328,9 +363,122 @@ class MainWindow(Gtk.Window):
         self.info_label.show()
         self.status.set_text("Erro")
 
+    def _conn_status_prefix(self):
+        if self._mouse_conn_type == "usb-c":
+            return "Conectado: cabo USB-C"
+        if self._mouse_conn_type == "dongle":
+            return "Conectado: dongle 2.4G"
+        return "Conectado: nenhum mouse"
+
+    def _log_discovery_snapshot(self, cands):
+        if not log.isEnabledFor(logging.DEBUG):
+            return
+        if not cands:
+            log.debug("descoberta: nenhum /dev/hidraw* 25a7:fa7e/fab0")
+            return
+        for c in cands:
+            ok, err_no = probe_node_open(c.path)
+            with HidrawLock(timeout=0.05) as lk:
+                lock_busy = lk.timed_out
+            log.debug(
+                "candidato %s vid:pid=%04x:%04x tipo=%s config=%s open_errno=%d flock_ocupado=%s",
+                c.path, c.vid, c.pid, c.connection_type, c.has_config, err_no, lock_busy,
+            )
+
+    def _sync_connection_selector(self):
+        cands = discover_candidates(device=self._device, config_only=True)
+        types = {c.connection_type for c in cands}
+        both = ("usb-c" in types and "dongle" in types)
+        self.conn_box.set_visible(both)
+        if both:
+            target = self._preferred_conn if self._preferred_conn in types else "usb-c"
+            self._conn_updating = True
+            try:
+                self.conn_combo.set_active_id(target)
+            finally:
+                self._conn_updating = False
+        return cands
+
+    def _on_conn_changed(self, combo):
+        if self._conn_updating:
+            return
+        choice = combo.get_active_id()
+        if choice not in ("usb-c", "dongle") or choice == self._preferred_conn:
+            return
+        self._preferred_conn = choice
+        cfg = C.load_config()
+        cfg["preferred_connection"] = choice
+        try:
+            C.save_config(cfg)
+        except OSError:
+            log.exception("erro ao salvar preferred_connection")
+        log.info("seletor de conexão alterado para %s", choice)
+        self.close_mouse()
+        self.reload()
+
+    def _setup_hotplug(self):
+        if GUdev is not None:
+            try:
+                self._udev_client = GUdev.Client(subsystems=["hidraw"])
+                self._udev_client.connect("uevent", self._on_udev_event)
+                log.info("monitoramento hotplug via GUdev-1.0 ativo")
+                return
+            except Exception as e:
+                log.warning("falha ao iniciar GUdev (%s); usando polling 2s", e)
+        self._hotplug_timer = GLib.timeout_add_seconds(2, self._poll_hotplug)
+        log.info("monitoramento hotplug via polling 2s ativo")
+
+    def _on_udev_event(self, _client, action, device):
+        node = device.get_device_file() if device else None
+        log.debug("GUdev uevent action=%s node=%s", action, node)
+        if action == "remove" and self.mouse is not None and node == getattr(self.mouse.t, "path", None):
+            log.info("nó ativo %s removido; fechando descritor", node)
+            self.close_mouse()
+        if self._hotplug_timer:
+            GLib.source_remove(self._hotplug_timer)
+        self._hotplug_timer = GLib.timeout_add(300, self._handle_hotplug_debounced)
+
+    def _handle_hotplug_debounced(self):
+        self._hotplug_timer = 0
+        self._check_hotplug_changes()
+        return False
+
+    def _poll_hotplug(self):
+        self._check_hotplug_changes()
+        return True
+
+    def _check_hotplug_changes(self):
+        cands = self._sync_connection_selector()
+        sig = tuple((c.path, c.pid, c.has_config) for c in cands)
+        if sig == self._last_cand_sig:
+            return
+        self._last_cand_sig = sig
+        self._log_discovery_snapshot(cands)
+        active_path = getattr(self.mouse.t, "path", None) if self.mouse is not None else None
+        paths = {c.path for c in cands}
+        if active_path and active_path not in paths:
+            log.info("nó %s não existe mais; fechando conexão", active_path)
+            self.close_mouse()
+        if not cands:
+            self.close_mouse()
+            self._mouse_conn_type = None
+            self.status.set_text("Conectado: nenhum mouse")
+            return
+        if not self.busy and self.mouse is None:
+            self.reload()
+
     def _ensure_mouse(self):
         if self.mouse is None:
+            cands = discover_candidates(
+                device=self._device,
+                config_only=True,
+                preferred_type=self._preferred_conn,
+            )
+            self._log_discovery_snapshot(cands)
             self.mouse = self.opener()
+            active_path = getattr(self.mouse.t, "path", None)
+            matched = next((c for c in cands if c.path == active_path), None)
+            self._mouse_conn_type = matched.connection_type if matched else None
         return self.mouse
 
     def _backup_once(self, mouse):
@@ -386,8 +534,15 @@ class MainWindow(Gtk.Window):
             cfg = P.decode_config(self._ensure_mouse().snapshot())
             cfg["_battery"] = self._read_battery()
             return cfg
-        self._run(work, lambda cfg: (self.populate(cfg), self.status.set_text("Configuração lida do mouse")),
-                  "Lendo o mouse…")
+        self._run(
+            work,
+            lambda cfg: (
+                self.populate(cfg),
+                self._sync_connection_selector(),
+                self.status.set_text(f"{self._conn_status_prefix()} · configuração lida"),
+            ),
+            "Lendo o mouse…",
+        )
 
     def reload_battery(self):
         self._run(self._read_battery, lambda st: (self._update_battery_ui(st), self.status.set_text("Bateria atualizada")),
@@ -534,12 +689,21 @@ class MainWindow(Gtk.Window):
     def close_mouse(self):
         if self.mouse is not None:
             self.mouse.close()
+            self.mouse = None
+        self._mouse_conn_type = None
 
 
-def main(device=None):
-    win = MainWindow(lambda: Mouse.open(device))
+def main(device=None, debug=False):
+    if debug:
+        logging.basicConfig(
+            level=logging.DEBUG,
+            format="%(asctime)s %(name)s %(levelname)s: %(message)s",
+        )
+        logging.getLogger("m719ctl").setLevel(logging.DEBUG)
+    win = MainWindow(device=device)
     win.connect("destroy", Gtk.main_quit)
     win.show_all()
+    win._sync_connection_selector()
     win.reload()
     Gtk.main()
     win.close_mouse()

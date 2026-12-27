@@ -91,11 +91,12 @@ def fake_bat(monkeypatch):
 
 
 def test_battery_cli(monkeypatch, capsys):
-    from m719ctl import battery as B
+    from m719ctl import battery as B, service as S
     st = B.BatteryStatus(
         percent=42, charging=False, source="dongle-2.4g",
         available=True, stale=False,
     )
+    monkeypatch.setattr(S, "query_service_battery", lambda refresh=True: None)
     monkeypatch.setattr(B, "read_battery_status", lambda device=None: st)
     assert cli.main(["battery"]) == 0
     assert "42%" in capsys.readouterr().out

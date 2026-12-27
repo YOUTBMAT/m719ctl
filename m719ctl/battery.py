@@ -21,7 +21,7 @@ import time
 from typing import Callable, Optional
 
 from . import protocol as P
-from .transport import Candidate, HidrawTransport, find_candidates
+from .transport import Candidate, HidrawLock, HidrawTransport, discover_candidates
 
 log = logging.getLogger("m719ctl.battery")
 
@@ -354,39 +354,6 @@ class LowBatteryPolicy:
 
 
 # --- I/O hidraw (08 04 principal, 0x06 fallback, 08 03 sondagem) ---------------
-def _lock_path() -> str:
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime and os.path.isdir(runtime):
-        return os.path.join(runtime, "m719ctl-hidraw.lock")
-    return f"/tmp/m719ctl-hidraw-{os.getuid()}.lock"
-
-
-class _HidrawLock:
-    """Serializa acesso ao hidraw entre processos via flock."""
-
-    def __init__(self):
-        self._fd: Optional[int] = None
-
-    def __enter__(self):
-        try:
-            self._fd = os.open(_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(self._fd, fcntl.LOCK_EX)
-        except OSError as e:
-            log.debug("flock indisponível: %s", e)
-            if self._fd is not None:
-                os.close(self._fd)
-                self._fd = None
-        return self
-
-    def __exit__(self, *exc):
-        if self._fd is not None:
-            try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-            finally:
-                os.close(self._fd)
-                self._fd = None
-
-
 def _drain_fd(fd: int) -> None:
     while select.select([fd], [], [], 0)[0]:
         try:
@@ -416,7 +383,7 @@ def _query_feature_08_cmd(
 ) -> tuple[Optional[bytes], list[str]]:
     assert pkt[1] not in FORBIDDEN_BATTERY_OPCODES
     target_cmd = pkt[1]
-    with _HidrawLock():
+    with HidrawLock(timeout=2.0):
         t = HidrawTransport(path)
         all_rx: list[str] = []
         matched: Optional[bytes] = None
@@ -512,12 +479,12 @@ def _select_candidates(
     device: Optional[str],
     candidates: Optional[list[Candidate]],
 ) -> list[Candidate]:
-    cands = list(candidates) if candidates is not None else find_candidates()
-    if device is not None:
-        return [c for c in cands if c.path == device]
-    cands = [c for c in cands if c.has_config] or cands
-    cands.sort(key=lambda c: (0 if c.pid == 0xFAB0 else 1, c.path))
-    return cands
+    return discover_candidates(
+        device=device,
+        config_only=True,
+        prefer_usb=True,
+        candidates=candidates,
+    )
 
 
 def read_battery_status(

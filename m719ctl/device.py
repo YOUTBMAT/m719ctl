@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Operações de alto nível sobre o mouse (leitura, escrita verificada, backup)."""
+import errno
 import json
+import logging
 import os
 import time
 
 from . import protocol as P
-from .transport import HidrawTransport, find_candidates
+from .transport import HidrawLock, HidrawTransport, discover_candidates
+
+logger = logging.getLogger("m719ctl.device")
 
 
 class MouseError(Exception):
@@ -43,30 +47,41 @@ class Mouse:
 
     # ---- abertura -----------------------------------------------------------------
     @classmethod
-    def open(cls, path=None, dry_run=False, log=None):
+    def open(cls, path=None, dry_run=False, log=None, preferred_type=None):
         """Abre o nó indicado, ou testa os candidatos até um responder a uma leitura."""
+        emit = log or logger.debug
         if path:
-            m = cls(HidrawTransport(path), dry_run, log)
-            return m
-        cands = find_candidates()
+            emit(f"abrindo nó explícito {path}")
+            with HidrawLock(timeout=2.0) as lk:
+                if lk.timed_out:
+                    emit(f"aviso: flock timeout ao abrir {path}")
+                return cls(HidrawTransport(path), dry_run, log)
+        cands = discover_candidates(preferred_type=preferred_type)
         if not cands:
+            emit("nenhum nó hidraw 25a7:fa7e/fab0 encontrado")
             raise NoDevice("mouse não encontrado (cabo/dongle conectado? regra udev instalada?)")
         errors = []
         for c in cands:
+            emit(f"tentando {c.path} vid:pid={c.vid:04x}:{c.pid:04x} tipo={c.connection_type} config={c.has_config}")
             m = None
             success = False
             for attempt in range(2):
                 try:
-                    m = cls(HidrawTransport(c.path), dry_run, log)
-                    # Primeiro tenta testar via feature report de bateria (mais confiável no dongle)
-                    data, _ = m.t.get_feature_report(P.BATTERY_REPORT_ID, P.BATTERY_REPORT_LEN)
-                    if data is not None and any(data):
+                    with HidrawLock(timeout=2.0) as lk:
+                        if lk.timed_out:
+                            emit(f"aviso: flock timeout em {c.path} (tentativa {attempt + 1})")
+                        m = cls(HidrawTransport(c.path), dry_run, log)
+                        # Primeiro tenta testar via feature report de bateria (mais confiável no dongle)
+                        data, _ = m.t.get_feature_report(P.BATTERY_REPORT_ID, P.BATTERY_REPORT_LEN)
+                        if data is not None and any(data):
+                            success = True
+                            break
+                        m.read(P.POLLING_ADDR, 2)
                         success = True
                         break
-                    m.read(P.POLLING_ADDR, 2)
-                    success = True
-                    break
                 except (NoReply, OSError) as e:
+                    err_no = getattr(e, "errno", None)
+                    emit(f"falha em {c.path} (tentativa {attempt + 1}): errno={err_no} {e}")
                     if m is not None:
                         try:
                             m.close()
@@ -75,10 +90,11 @@ class Mouse:
                         m = None
                     if attempt == 1:
                         msg = getattr(e, "strerror", str(e)) if isinstance(e, OSError) else "sem resposta"
-                        if isinstance(e, OSError) and e.errno == 13:
+                        if err_no == errno.EACCES:
                             msg = "Permission denied (execute 'sudo sh packaging/install.sh')"
                         errors.append(f"{c.path}: {msg}")
             if success:
+                emit(f"conectado em {c.path} ({c.connection_type})")
                 return m
         raise NoDevice("nenhum nó respondeu: " + "; ".join(errors))
 
@@ -117,7 +133,8 @@ class Mouse:
         return out
 
     def snapshot(self):
-        return self.read(0, P.CONFIG_SIZE)
+        with HidrawLock(timeout=2.0):
+            return self.read(0, P.CONFIG_SIZE)
 
     def read_battery(self, nudge=False):
         """Status de energia (Report ID 6). Fica fora do mapa de endereços 0x00-0xA7.
@@ -166,17 +183,18 @@ class Mouse:
             self.commit()
             return
         expected = self._expected_bytes(packets)
-        for attempt in range(3):
-            for p in packets:
-                self.t.send_feature(p)
-                time.sleep(WRITE_GAP)
-            if not verify:
-                break
-            if all(self.read(a, len(d)) == bytes(d) for a, d in expected):
-                break
-        else:
-            raise VerifyError("o mouse não confirmou a escrita (leitura de volta difere)")
-        self.commit()
+        with HidrawLock(timeout=2.0):
+            for attempt in range(3):
+                for p in packets:
+                    self.t.send_feature(p)
+                    time.sleep(WRITE_GAP)
+                if not verify:
+                    break
+                if all(self.read(a, len(d)) == bytes(d) for a, d in expected):
+                    break
+            else:
+                raise VerifyError("o mouse não confirmou a escrita (leitura de volta difere)")
+            self.commit()
 
     # ---- operações de alto nível ----------------------------------------------------
     def set_polling(self, hz):
@@ -189,21 +207,23 @@ class Mouse:
         self.write_packets(P.dpi_color_packets(colors))
 
     def set_led(self, effect, rgb=(255, 0, 0), speed=5, brightness=10):
-        if effect == P.EFFECT_OFF:
-            cur = self.read(P.LED_ADDR, 7)
-            if not P.record_ok(cur):
-                raise MouseError("registro de LED lido não passou no checksum; abortando")
-            self.write_packets(P.led_off_packets(cur[:6]))
-        else:
-            self.write_packets(P.led_packets(effect, rgb, speed, brightness))
+        with HidrawLock(timeout=2.0):
+            if effect == P.EFFECT_OFF:
+                cur = self.read(P.LED_ADDR, 7)
+                if not P.record_ok(cur):
+                    raise MouseError("registro de LED lido não passou no checksum; abortando")
+                self.write_packets(P.led_off_packets(cur[:6]))
+            else:
+                self.write_packets(P.led_packets(effect, rgb, speed, brightness))
 
     def set_dpi_effect(self, mode):
         """mode: 0 desliga; 1/2 escolhe o modo; True mantém o modo atual (ou usa 1)."""
-        cfg = P.decode_config(self.read(0, P.CONFIG_SIZE))["dpi_effect"]
-        tail = cfg["tail"] if cfg["ok"] else P.DPI_EFFECT_TAIL_DEFAULT   # preserva brilho/velocidade
-        if mode is True:
-            mode = cfg["mode"] if cfg["ok"] and cfg["mode"] else 1
-        self.write_packets(P.dpi_effect_packets(int(mode), tail))
+        with HidrawLock(timeout=2.0):
+            cfg = P.decode_config(self.read(0, P.CONFIG_SIZE))["dpi_effect"]
+            tail = cfg["tail"] if cfg["ok"] else P.DPI_EFFECT_TAIL_DEFAULT   # preserva brilho/velocidade
+            if mode is True:
+                mode = cfg["mode"] if cfg["ok"] and cfg["mode"] else 1
+            self.write_packets(P.dpi_effect_packets(int(mode), tail))
 
     def read_buttons(self):
         """As 16 ações atuais; recusa se algum registro não passar no checksum."""
@@ -215,12 +235,13 @@ class Mouse:
 
     def set_buttons(self, changes):
         """changes: {índice: (tipo, p1, p2)}. Lê a tabela, troca só esses e regrava as 16."""
-        table = self.read_buttons()
-        for idx, action in changes.items():
-            if not 0 <= idx < P.BUTTON_COUNT:
-                raise ValueError(f"botão {idx} fora de 0..{P.BUTTON_COUNT - 1}")
-            table[idx] = tuple(action)
-        self.write_packets(P.button_packets(table))      # valida "pelo menos um clique esquerdo"
+        with HidrawLock(timeout=2.0):
+            table = self.read_buttons()
+            for idx, action in changes.items():
+                if not 0 <= idx < P.BUTTON_COUNT:
+                    raise ValueError(f"botão {idx} fora de 0..{P.BUTTON_COUNT - 1}")
+                table[idx] = tuple(action)
+            self.write_packets(P.button_packets(table))      # valida "pelo menos um clique esquerdo"
 
     # ---- backup / restauração ---------------------------------------------------------
     def backup(self, directory=None):

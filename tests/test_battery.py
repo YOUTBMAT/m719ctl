@@ -264,9 +264,12 @@ def test_cli_battery_json_raw_and_csv(monkeypatch, tmp_path, capsys):
 
 
 def test_cli_wired_never_prints_zero_percent(monkeypatch, capsys):
+    from m719ctl import service as S
+
     st = B.parse_battery_report(
         FEAT6_WIRED_REAL, "usb-c", cached_percent=90, device="/dev/hidraw2", updated_at="2026-12-26T22:26:00"
     )
+    monkeypatch.setattr(S, "query_service_battery", lambda refresh=True: None)
     monkeypatch.setattr(B, "read_battery_status", lambda device=None: st)
     assert cli.main(["battery"]) == 0
     out = capsys.readouterr().out
@@ -329,7 +332,7 @@ def test_cli_battery_prefers_service_when_running(monkeypatch, capsys):
 
 
 def test_cli_doctor_runs(monkeypatch, capsys):
-    monkeypatch.setattr("m719ctl.cli.find_candidates", lambda: [])
+    monkeypatch.setattr("m719ctl.cli.discover_candidates", lambda: [])
     assert cli.main(["doctor"]) == 0
     out = capsys.readouterr().out
     assert "systemd --user" in out and "hidraw" in out and "D-Bus" in out

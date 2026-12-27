@@ -11,7 +11,7 @@ from . import battery as B
 from . import config as C
 from . import protocol as P
 from .device import Mouse, MouseError, NoReply
-from .transport import find_candidates
+from .transport import discover_candidates, probe_node_open
 
 
 def _rgb(text):
@@ -37,7 +37,7 @@ def _mark(ok):
 
 
 def cmd_list(args, _mouse):
-    cands = find_candidates()
+    cands = discover_candidates()
     if not cands:
         print("Nenhum dispositivo 25a7:fab0 / 25a7:fa7e encontrado.")
         return 1
@@ -297,8 +297,8 @@ def cmd_button(args, mouse):
 def cmd_probe(args, _mouse):
     """Diagnóstico somente leitura: varre feature/input reports e endereços de config
     além do que já decodificamos, procurando dados de bateria/status. Não grava nada."""
-    from .transport import HidrawTransport, find_candidates
-    cands = find_candidates()
+    from .transport import HidrawTransport
+    cands = discover_candidates()
     if not cands:
         print("Nenhum dispositivo encontrado.")
         return 1
@@ -354,12 +354,13 @@ def cmd_doctor(_args, _mouse):
         print(f"  erro ao consultar systemd: {e}")
 
     print("\n== Nós hidraw (25a7:fa7e / 25a7:fab0) ==")
-    cands = find_candidates()
+    cands = discover_candidates()
     if not cands:
         print("  nenhum nó encontrado")
     for c in cands:
-        rw = os.access(c.path, os.R_OK | os.W_OK)
-        print(f"  {c}  rw={'ok' if rw else 'SEM PERMISSÃO'}")
+        ok, err_no = probe_node_open(c.path)
+        err_str = "ok (errno=0)" if ok else f"errno={err_no} ({os.strerror(err_no)})"
+        print(f"  {c.path}  vid:pid={c.vid:04x}:{c.pid:04x}  tipo={c.connection_type}  config={c.has_config}  open={err_str}")
 
     print("\n== D-Bus (org.m719ctl.Battery) ==")
     try:
@@ -408,7 +409,7 @@ def cmd_gui(args, _mouse):
         print("erro: GTK3/PyGObject não encontrado. Instale com:\n"
               "  sudo apt install python3-gi gir1.2-gtk-3.0", file=sys.stderr)
         return 2
-    return gui_main(args.device)
+    return gui_main(args.device, debug=getattr(args, "debug", False))
 
 
 def cmd_backup(args, mouse):
@@ -489,7 +490,9 @@ def build_parser():
     s.add_argument("action", type=_parse_action, metavar="AÇÃO")
     s.set_defaults(fn=cmd_button)
 
-    sub.add_parser("gui", help="abrir a interface gráfica").set_defaults(fn=cmd_gui, needs_mouse=False)
+    g = sub.add_parser("gui", help="abrir a interface gráfica")
+    g.add_argument("--debug", action="store_true", help="log detalhado de descoberta e tema")
+    g.set_defaults(fn=cmd_gui, needs_mouse=False)
 
     s = sub.add_parser("service", help="executar o serviço D-Bus de bateria")
     s.add_argument("--debug", action="store_true", help="log detalhado em foreground")
